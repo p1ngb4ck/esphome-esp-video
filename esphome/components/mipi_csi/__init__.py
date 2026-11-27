@@ -1,13 +1,16 @@
+import difflib
 import logging
-import re
 
 from esphome import automation, pins
 import esphome.codegen as cg
-from esphome.components import esp32, i2c
+from esphome.components import esp32, i2c, logger, network
+from esphome.components.const import CONF_PIXEL_FORMAT
 from esphome.components.esp32 import add_idf_component, add_idf_sdkconfig_option
 from esphome.components.esp32.const import VARIANT_ESP32P4
+from esphome.components.esp_ldo import DOMAIN as ESP_LDO_DOMAIN
 import esphome.config_validation as cv
 from esphome.const import (
+    CONF_CHANNEL,
     CONF_FREQUENCY,
     CONF_I2C_ID,
     CONF_ID,
@@ -15,9 +18,9 @@ from esphome.const import (
     CONF_RESET_PIN,
     CONF_RESOLUTION,
     CONF_SENSOR,
-    CONF_TRIGGER_ID,
     Framework,
 )
+from esphome.core import CORE
 from esphome.core.entity_helpers import setup_entity
 from esphome.types import ConfigType
 
@@ -26,82 +29,96 @@ from .const import (
     CONF_FRAME_BUFFER_COUNT,
     CONF_FRAMERATE,
     CONF_HORIZONTAL_FLIP,
-    CONF_INIT_LDO,
+    CONF_IDLE_FRAMERATE,
     CONF_JPEG_QUALITY,
     CONF_ON_IMAGE,
     CONF_ON_STREAM_START,
     CONF_ON_STREAM_STOP,
-    CONF_PIXEL_FORMAT,
     CONF_POWER_PIN,
     CONF_SCCB_FREQUENCY,
     CONF_VERTICAL_FLIP,
 )
-from .sensors import SENSOR_FORMATS
-
-_LOGGER = logging.getLogger(__name__)
+from .sensors import SENSOR_FORMATS, format_resolution, sensor_formats
 
 DOMAIN = "mipi_csi"
 CODEOWNERS = ["@Horstexplorer"]
 
 DEPENDENCIES = ["esp32", "i2c", "psram"]
 AUTO_LOAD = ["camera"]
-MULTI_CONF = False
 
 mipi_csi_ns = cg.esphome_ns.namespace("mipi_csi")
 MipiCsiCamera = mipi_csi_ns.class_("MipiCsiCamera", cg.Component, cg.EntityBase)
 CameraImageData = mipi_csi_ns.struct("CameraImageData")
-MipiCsiImageTrigger = mipi_csi_ns.class_(
-    "MipiCsiImageTrigger", automation.Trigger.template()
-)
-MipiCsiStreamStartTrigger = mipi_csi_ns.class_(
-    "MipiCsiStreamStartTrigger", automation.Trigger.template()
-)
-MipiCsiStreamStopTrigger = mipi_csi_ns.class_(
-    "MipiCsiStreamStopTrigger", automation.Trigger.template()
-)
 
-PixelFormat = mipi_csi_ns.enum("PixelFormat", is_class=True)
+_LOGGER = logging.getLogger(__name__)
+
+# esp_video powers the MIPI D-PHY from this LDO channel unless another component already does.
+CSI_LDO_CHANNEL = 3
+
+
+def _fourcc(code: str) -> int:
+    return int.from_bytes(code.encode(), "little")
+
+
+# V4L2 fourcc, JPEG encoder input, chroma subsampling, bytes per pixel, matching sensor output
 PIXEL_FORMATS = {
-    "RGB565": PixelFormat.PIXEL_FORMAT_RGB565,
-    "RGB888": PixelFormat.PIXEL_FORMAT_RGB888,
-    "YUV422": PixelFormat.PIXEL_FORMAT_YUV422,
-    "GRAYSCALE": PixelFormat.PIXEL_FORMAT_GRAYSCALE,
+    "RGB565": (_fourcc("RGBP"), "RGB565", "YUV422", 2, "RGB565"),
+    "RGB888": (_fourcc("RGB3"), "RGB888", "YUV444", 3, "RGB888"),
+    "YUV422": (_fourcc("UYVY"), "YUV422", "YUV422", 2, "YUV422"),
+    "GRAYSCALE": (_fourcc("GREY"), "GRAY", "GRAY", 1, "GRAYSCALE"),
 }
+# The prebuilt esp_ipa library logs at DEBUG on every frame, past ESPHome's IDF log level
+IPA_LOG_TAGS = (
+    "esp_ipa_ian",
+    "esp_ipa_agc",
+    "esp_ipa_acc",
+    "esp_ipa_adn",
+    "esp_ipa_atc",
+)
 
-_RESOLUTION_PATTERN = re.compile(r"^\s*(\d+)\s*[xX]\s*(\d+)\s*$")
+FLIP_FLAGS = {CONF_HORIZONTAL_FLIP: 0, CONF_VERTICAL_FLIP: 2}
 
 
 def validate_sensor(value: str) -> str:
-    """Accepts a built-in sensor, or the name of one whose driver comes from another IDF component."""
+    """A built-in sensor, or one whose driver comes from another IDF component."""
     value = cv.string_strict(value).strip().upper()
-    if not value:
-        raise cv.Invalid("Sensor name must not be empty")
     if value not in SENSOR_FORMATS:
+        # Warn only: real sensors such as SC2356 are one digit from a built-in name
+        close = difflib.get_close_matches(value, SENSOR_FORMATS, n=1, cutoff=0.8)
         _LOGGER.warning(
-            "Sensor '%s' is not built into esp_cam_sensor. Its driver must come from another "
-            "IDF component (for example under esp32: framework: components:). Built-in "
-            "sensors are: %s",
+            "Sensor '%s' is not built into esp_cam_sensor%s. Its driver must come from another "
+            "IDF component (for example under esp32: framework: components:).",
             value,
-            ", ".join(SENSOR_FORMATS),
+            f" (did you mean '{close[0]}'?)" if close else "",
         )
     return value
 
 
-def validate_resolution(value: str) -> tuple[int, int]:
-    """Parses a `WIDTHxHEIGHT` resolution into a pair of pixel counts."""
-    value = cv.string(value)
-    match = _RESOLUTION_PATTERN.match(value)
-    if match is None:
-        raise cv.Invalid(f"Resolution must be written as WIDTHxHEIGHT, got '{value}'")
-    width, height = int(match.group(1)), int(match.group(2))
-    # A zero is what tells the component to keep the sensor's own resolution, and anything above
-    # 65535 does not fit the size the component stores, so neither may reach it from here.
-    for dimension, name in ((width, "Width"), (height, "Height")):
-        if not 1 <= dimension <= 65535:
-            raise cv.Invalid(
-                f"{name} must be between 1 and 65535, got {dimension} in '{value}'"
-            )
-    return width, height
+def _validate_resolution(config: ConfigType) -> ConfigType:
+    if (resolution := config.get(CONF_RESOLUTION)) is None:
+        return config
+    sensor = config[CONF_SENSOR]
+    if sensor in SENSOR_FORMATS and not sensor_formats(sensor, resolution):
+        supported = sorted({format_resolution(fmt) for fmt in SENSOR_FORMATS[sensor]})
+        raise cv.Invalid(
+            f"{sensor} cannot capture {resolution[0]}x{resolution[1]}. Supported "
+            f"resolutions are: {', '.join(f'{w}x{h}' for w, h in supported)}",
+            path=[CONF_RESOLUTION],
+        )
+    return config
+
+
+def _whole_framerate(value: float) -> float:
+    """The capture rate is a whole number of frames per second."""
+    if value != int(value):
+        raise cv.Invalid("framerate must be a whole number of fps")
+    return value
+
+
+def _request_high_performance_networking(config: ConfigType) -> ConfigType:
+    """Streams send whole frames; the default lwIP buffers cap them at about a third of the frame rate."""
+    network.require_high_performance_networking()
+    return config
 
 
 CONFIG_SCHEMA = cv.All(
@@ -109,23 +126,26 @@ CONFIG_SCHEMA = cv.All(
         {
             cv.GenerateID(): cv.declare_id(MipiCsiCamera),
             cv.Required(CONF_SENSOR): validate_sensor,
-            cv.Optional(CONF_RESOLUTION): validate_resolution,
-            cv.Optional(CONF_PIXEL_FORMAT, default="RGB565"): cv.enum(
-                PIXEL_FORMATS, upper=True
+            cv.Optional(CONF_RESOLUTION): cv.dimensions,
+            cv.Optional(CONF_PIXEL_FORMAT, default="RGB565"): cv.one_of(
+                *PIXEL_FORMATS, upper=True
             ),
             cv.Optional(CONF_JPEG_QUALITY, default=40): cv.int_range(min=10, max=100),
             cv.Optional(CONF_FRAMERATE, default="10 fps"): cv.All(
-                cv.framerate, cv.Range(min=1, max=60)
+                cv.framerate, cv.Range(min=1, max=60), _whole_framerate
             ),
-            cv.Optional(CONF_INIT_LDO, default=True): cv.boolean,
+            cv.Optional(CONF_IDLE_FRAMERATE, default="0.1 fps"): cv.All(
+                cv.framerate, cv.Range(min=0, max=1)
+            ),
+            cv.Optional(CONF_FRAME_BUFFER_COUNT, default=2): cv.int_range(min=1, max=3),
             cv.Optional(CONF_HORIZONTAL_FLIP): cv.boolean,
             cv.Optional(CONF_VERTICAL_FLIP): cv.boolean,
             cv.GenerateID(CONF_I2C_ID): cv.use_id(i2c.InternalI2CBus),
             cv.Required(CONF_SCCB_FREQUENCY): cv.All(
                 cv.frequency, cv.Range(min=10000, max=1000000)
             ),
-            cv.Optional(CONF_RESET_PIN): pins.internal_gpio_output_pin_number,
-            cv.Optional(CONF_POWER_PIN): pins.internal_gpio_output_pin_number,
+            cv.Optional(CONF_RESET_PIN): pins.gpio_output_pin_schema,
+            cv.Optional(CONF_POWER_PIN): pins.gpio_output_pin_schema,
             cv.Optional(CONF_EXTERNAL_CLOCK): cv.Schema(
                 {
                     cv.Required(CONF_PIN): pins.internal_gpio_output_pin_number,
@@ -134,59 +154,73 @@ CONFIG_SCHEMA = cv.All(
                     ),
                 }
             ),
-            cv.Optional(CONF_ON_STREAM_START): automation.validate_automation(
-                {
-                    cv.GenerateID(CONF_TRIGGER_ID): cv.declare_id(
-                        MipiCsiStreamStartTrigger
-                    )
-                }
-            ),
-            cv.Optional(CONF_ON_STREAM_STOP): automation.validate_automation(
-                {
-                    cv.GenerateID(CONF_TRIGGER_ID): cv.declare_id(
-                        MipiCsiStreamStopTrigger
-                    )
-                }
-            ),
-            cv.Optional(CONF_ON_IMAGE): automation.validate_automation(
-                {cv.GenerateID(CONF_TRIGGER_ID): cv.declare_id(MipiCsiImageTrigger)}
-            ),
+            cv.Optional(CONF_ON_STREAM_START): automation.validate_automation({}),
+            cv.Optional(CONF_ON_STREAM_STOP): automation.validate_automation({}),
+            cv.Optional(CONF_ON_IMAGE): automation.validate_automation({}),
         }
     ).extend(cv.COMPONENT_SCHEMA),
+    _validate_resolution,
+    _request_high_performance_networking,
     cv.only_with_framework(Framework.ESP_IDF),
     esp32.only_on_variant(supported=[VARIANT_ESP32P4]),
 )
 
-SETTERS = {
-    CONF_PIXEL_FORMAT: "set_pixel_format",
-    CONF_JPEG_QUALITY: "set_jpeg_quality",
-    CONF_HORIZONTAL_FLIP: "set_horizontal_flip",
-    CONF_VERTICAL_FLIP: "set_vertical_flip",
-    CONF_FRAME_BUFFER_COUNT: "set_frame_buffer_count",
-    CONF_RESET_PIN: "set_reset_pin",
-    CONF_POWER_PIN: "set_power_pin",
-}
+
+_CALLBACK_AUTOMATIONS = (
+    automation.CallbackAutomation(
+        CONF_ON_STREAM_START,
+        "add_on_stream_callback",
+        forwarder=automation.TriggerOnTrueForwarder,
+    ),
+    automation.CallbackAutomation(
+        CONF_ON_STREAM_STOP,
+        "add_on_stream_callback",
+        forwarder=automation.TriggerOnFalseForwarder,
+    ),
+    automation.CallbackAutomation(
+        CONF_ON_IMAGE, "add_on_image_callback", [(CameraImageData, "image")]
+    ),
+)
 
 
 async def to_code(config: ConfigType) -> None:
     cg.add_define("USE_CAMERA")
-    var = cg.new_Pvariable(config[CONF_ID])
+    fourcc, jpeg_input, sub_sample, bytes_per_pixel, sensor_format = PIXEL_FORMATS[
+        config[CONF_PIXEL_FORMAT]
+    ]
+    idle_framerate = config[CONF_IDLE_FRAMERATE]
+    var = cg.new_Pvariable(
+        config[CONF_ID],
+        config[CONF_SENSOR],
+        await cg.get_variable(config[CONF_I2C_ID]),
+        int(config[CONF_SCCB_FREQUENCY]),
+        cg.RawExpression(f"{fourcc:#010x}"),
+        bytes_per_pixel,
+        cg.RawExpression(f"JPEG_ENCODE_IN_FORMAT_{jpeg_input}"),
+        cg.RawExpression(f"JPEG_DOWN_SAMPLING_{sub_sample}"),
+        config[CONF_JPEG_QUALITY],
+        config[CONF_FRAME_BUFFER_COUNT],
+        int(config[CONF_FRAMERATE]),
+        int(1000 / idle_framerate) if idle_framerate else 0,
+        cg.RawExpression(f"ESP_CAM_SENSOR_PIXFORMAT_{sensor_format}"),
+    )
+    # On a UART logger esp_ipa's per-frame logs starve the main loop
+    for tag in IPA_LOG_TAGS:
+        await logger.request_tag_log_level(tag, "WARN")
     await setup_entity(var, config, "camera")
     await cg.register_component(var, config)
 
-    for key, setter in SETTERS.items():
-        if key in config:
-            cg.add(getattr(var, setter)(config[key]))
-
     if (resolution := config.get(CONF_RESOLUTION)) is not None:
         cg.add(var.set_resolution(*resolution))
-    cg.add(var.set_sensor_name(config[CONF_SENSOR]))
-    cg.add(var.set_init_ldo(config.get(CONF_INIT_LDO)))
-    cg.add(var.set_framerate(int(config[CONF_FRAMERATE])))
-    cg.add(var.set_sccb_frequency(int(config[CONF_SCCB_FREQUENCY])))
-
-    i2c_bus = await cg.get_variable(config[CONF_I2C_ID])
-    cg.add(var.set_i2c_bus(i2c_bus))
+    # Bit n marks the flip as configured, bit n + 1 holds its value.
+    if flip_flags := sum(
+        (1 | config[key] << 1) << shift
+        for key, shift in FLIP_FLAGS.items()
+        if key in config
+    ):
+        cg.add(var.set_flip_flags(flip_flags))
+    await cg.add_pin(var.set_reset_pin, config.get(CONF_RESET_PIN))
+    await cg.add_pin(var.set_power_pin, config.get(CONF_POWER_PIN))
 
     if (external_clock := config.get(CONF_EXTERNAL_CLOCK)) is not None:
         cg.add(
@@ -196,39 +230,44 @@ async def to_code(config: ConfigType) -> None:
         )
         add_idf_sdkconfig_option("CONFIG_CAMERA_XCLK_USE_ESP_CLOCK_ROUTER", True)
 
-    for conf_key, args in (
-        (CONF_ON_STREAM_START, []),
-        (CONF_ON_STREAM_STOP, []),
-        (CONF_ON_IMAGE, [(CameraImageData, "image")]),
+    # An esp_ldo entry for the CSI channel already powers the D-PHY; claiming it again fails.
+    if any(
+        ldo[CONF_CHANNEL] == CSI_LDO_CHANNEL
+        for ldo in CORE.config.get(ESP_LDO_DOMAIN, [])
     ):
-        for conf in config.get(conf_key, []):
-            trigger = cg.new_Pvariable(conf[CONF_TRIGGER_ID], var)
-            await automation.build_automation(trigger, args, conf)
+        cg.add_define("USE_MIPI_CSI_EXTERNAL_LDO")
+
+    if CONF_ON_IMAGE in config:
+        cg.add_define("USE_MIPI_CSI_IMAGE_CALLBACK")
+    if CONF_ON_STREAM_START in config or CONF_ON_STREAM_STOP in config:
+        cg.add_define("USE_MIPI_CSI_STREAM_CALLBACK")
+    await automation.build_callback_automations(var, config, _CALLBACK_AUTOMATIONS)
 
     _add_idf_config(config)
 
 
 def _add_idf_config(config: ConfigType) -> None:
+    add_idf_component(name="espressif/esp_video", ref="2.6.0")
+    add_idf_component(name="espressif/esp_cam_sensor", ref="2.7.0")
+    add_idf_component(name="espressif/esp_ipa", ref="2.5.0")
 
     sensor = config[CONF_SENSOR]
-    if (formats := SENSOR_FORMATS.get(sensor)) is not None:
+    # A sensor whose driver comes from another IDF component brings its own Kconfig.
+    if sensor in SENSOR_FORMATS:
         add_idf_sdkconfig_option(f"CONFIG_CAMERA_{sensor}", True)
-        for format_option in formats:
-            add_idf_sdkconfig_option(f"CONFIG_{format_option}", True)
+        for fmt in sensor_formats(sensor, config.get(CONF_RESOLUTION)):
+            add_idf_sdkconfig_option(f"CONFIG_CAMERA_{sensor}_MIPI_{fmt}", True)
 
     for option, value in {
-        # The MIPI-CSI capture path is the only one used. DVP defaults to on, so turn it off; SPI
-        # is already off unless an SPI sensor selects it, so it needs no entry here.
         "CONFIG_ESP_VIDEO_ENABLE_MIPI_CSI_VIDEO_DEVICE": True,
-        "CONFIG_ESP_VIDEO_ENABLE_DVP_VIDEO_DEVICE": False,
-        # The ISP debayers RAW sensors. Its pipeline controller is what runs the IPA algorithms
-        # (auto exposure, auto white balance, denoise) and is off by default.
+        "CONFIG_ESP_VIDEO_ENABLE_DVP_VIDEO_DEVICE": False,  # on by default
+        # Debayers RAW sensors; the controller runs auto exposure and white balance
         "CONFIG_ESP_VIDEO_ENABLE_ISP_VIDEO_DEVICE": True,
         "CONFIG_ESP_VIDEO_ENABLE_ISP_PIPELINE_CONTROLLER": True,
-        # The video devices are reached as /dev/videoN, so open(), ioctl() and mmap() all go
-        # through VFS. Select support is deliberately not requested: the capture task blocks in
-        # VIDIOC_DQBUF and esp_video registers no select handlers, so ESPHome is free to leave
-        # CONFIG_VFS_SUPPORT_SELECT off and save the code it would otherwise pull in.
-        "CONFIG_VFS_SUPPORT_IO": True,
+        # Without its spare buffer the driver writes the next frame over the one being encoded
+        "CONFIG_ESP_VIDEO_DISABLE_MIPI_CSI_DRIVER_BACKUP_BUFFER": False,
+        "CONFIG_VFS_SUPPORT_IO": True,  # /dev/videoN
+        # With mipi_dsi (ISR cache safe GDMA) the CSI controller must be in internal RAM
+        "CONFIG_CAM_CTLR_MIPI_CSI_ISR_CACHE_SAFE": True,
     }.items():
         add_idf_sdkconfig_option(option, value)
