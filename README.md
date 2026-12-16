@@ -17,7 +17,8 @@ interlocked with.
 Chips: ESP32-P4
 
 Needs: [esphome-esp32-platform](https://github.com/p1ngb4ck/esphome-esp32-platform),
-[esphome-mipi-display](https://github.com/p1ngb4ck/esphome-mipi-display)
+[esphome-mipi-display](https://github.com/p1ngb4ck/esphome-mipi-display),
+the lvgl topic [dev-lvgl_9.5](https://github.com/p1ngb4ck/dev-lvgl_9.5)
 
 ```yaml
 external_components:
@@ -27,6 +28,8 @@ external_components:
   - source: github://p1ngb4ck/esphome-esp32-platform@main
     components: [esp32]
   - source: github://p1ngb4ck/esphome-mipi-display@main
+    components: [display]
+  - source: github://p1ngb4ck/dev-lvgl_9.5@main
     components: [lvgl]
 i2c: {sda: GPIO7, scl: GPIO8}
 mipi_csi:
@@ -75,20 +78,20 @@ Components (folder on `main` - options):
 - [`runtime_image`][c-runtime_image] - JPEG decoder per chip (no options of its own)
 - [`screen_capture`][c-screen_capture] - [screen_capture][o-sc]
 - [`stream_receiver`][c-stream_receiver] - [stream_receiver][o-sr]
-- LVGL `video_output` (in `lvgl` / `display` of this repo's main; owner of lvgl / display: esphome-mipi-display) -
+- LVGL `video_output` (`display` part in esphome-mipi-display, `lvgl` part in the lvgl topic dev-lvgl_9.5) -
   [LVGL video_output][o-vo]
 
-[c-apps]: https://github.com/p1ngb4ck/esphome-esp-video/tree/main/esphome/components/apps
-[c-avi]: https://github.com/p1ngb4ck/esphome-esp-video/tree/main/esphome/components/avi
-[c-camera]: https://github.com/p1ngb4ck/esphome-esp-video/tree/main/esphome/components/camera
-[c-camera_encoder]: https://github.com/p1ngb4ck/esphome-esp-video/tree/main/esphome/components/camera_encoder
-[c-media_player]: https://github.com/p1ngb4ck/esphome-esp-video/tree/main/esphome/components/media_player
-[c-mipi_csi]: https://github.com/p1ngb4ck/esphome-esp-video/tree/main/esphome/components/mipi_csi
-[c-online_image]: https://github.com/p1ngb4ck/esphome-esp-video/tree/main/esphome/components/online_image
-[c-rtsp_server]: https://github.com/p1ngb4ck/esphome-esp-video/tree/main/esphome/components/rtsp_server
-[c-runtime_image]: https://github.com/p1ngb4ck/esphome-esp-video/tree/main/esphome/components/runtime_image
-[c-screen_capture]: https://github.com/p1ngb4ck/esphome-esp-video/tree/main/esphome/components/screen_capture
-[c-stream_receiver]: https://github.com/p1ngb4ck/esphome-esp-video/tree/main/esphome/components/stream_receiver
+[c-apps]: https://github.com/p1ngb4ck/esphome-esp-video/tree/main/components/apps
+[c-avi]: https://github.com/p1ngb4ck/esphome-esp-video/tree/main/components/avi
+[c-camera]: https://github.com/p1ngb4ck/esphome-esp-video/tree/main/components/camera
+[c-camera_encoder]: https://github.com/p1ngb4ck/esphome-esp-video/tree/main/components/camera_encoder
+[c-media_player]: https://github.com/p1ngb4ck/esphome-esp-video/tree/main/components/media_player
+[c-mipi_csi]: https://github.com/p1ngb4ck/esphome-esp-video/tree/main/components/mipi_csi
+[c-online_image]: https://github.com/p1ngb4ck/esphome-esp-video/tree/main/components/online_image
+[c-rtsp_server]: https://github.com/p1ngb4ck/esphome-esp-video/tree/main/components/rtsp_server
+[c-runtime_image]: https://github.com/p1ngb4ck/esphome-esp-video/tree/main/components/runtime_image
+[c-screen_capture]: https://github.com/p1ngb4ck/esphome-esp-video/tree/main/components/screen_capture
+[c-stream_receiver]: https://github.com/p1ngb4ck/esphome-esp-video/tree/main/components/stream_receiver
 
 Branches:
 - [main][b-main] (the whole topic)
@@ -136,9 +139,11 @@ Branches:
 
 Needed topic repos:
 - [esphome-esp32-platform](https://github.com/p1ngb4ck/esphome-esp32-platform): `esp32` (IDF component override
-  path; `require_hw_jpeg()` / `require_h264_encoder()` are this repo's branches today).
-- [esphome-mipi-display](https://github.com/p1ngb4ck/esphome-mipi-display): `lvgl`, `display`, `mipi`, `mipi_dsi`
-  (DSI scanout, LVGL color depth 32).
+  path, `require_hw_jpeg()`, `require_h264_encoder()`).
+- [esphome-mipi-display](https://github.com/p1ngb4ck/esphome-mipi-display): `display` (video output, DSI scanout),
+  `mipi`, `mipi_dsi`.
+- [dev-lvgl_9.5](https://github.com/p1ngb4ck/dev-lvgl_9.5) (lvgl topic): `lvgl` (`video_output:`, color depth 32).
+- [esphome-network](https://github.com/p1ngb4ck/esphome-network): `api` (camera images only as JPEG).
 - [esphome-storage-interface](https://github.com/p1ngb4ck/esphome-storage-interface): `storage` (avi, pictures,
   screen_capture, online_image paths).
 - [esphome-relay-link](https://github.com/p1ngb4ck/esphome-relay-link): `relay_link` (media player options,
@@ -158,7 +163,7 @@ LVGL), an AVI player with sound, screenshots and screencasts of the UI, a stream
 streamed from Home Assistant, pictures, slideshows, play queues and on-screen controls for every media player, and
 an app structure that keeps apps from fighting over the screen.
 
-Base: ESPHome `dev` at `a5a75738ad`.
+Base: ESPHome `dev` at `994a87176f`.
 
 ## Examples
 
@@ -171,7 +176,9 @@ external_components:
   - source: github://p1ngb4ck/esphome-esp32-platform@main
     components: [esp32]
   - source: github://p1ngb4ck/esphome-mipi-display@main
-    components: [display, lvgl, mipi, mipi_dsi]
+    components: [display, mipi, mipi_dsi]
+  - source: github://p1ngb4ck/dev-lvgl_9.5@main
+    components: [lvgl]
 
 i2c:
   sda: GPIO7
@@ -226,7 +233,7 @@ player's `pictures` / `controls` / `queue` / `extended_api_services`, `online_im
 
 ## Branches
 
-One branch per change; `main` contains every branch. Base: ESPHome `dev` at `a5a75738ad`. The video output builds on
+One branch per change; `main` contains every branch. Base: ESPHome `dev` at `994a87176f`. The video output builds on
 the display topic's scanout and color depth 32 ([esphome-mipi-display](https://github.com/p1ngb4ck/esphome-mipi-display)
 `pr/mipi-dsi-scanout`, `pr/lvgl-color-depth-32`). `pr/display-video-output` is also based on esphome-hid's
 `pr/lvgl-remote-input` ([esphome-hid](https://github.com/p1ngb4ck/esphome-hid)); that is branch history, no esp-video
@@ -302,8 +309,11 @@ esp_ipa are Espressif's (Apache-2.0). Everyone this project builds on:
 
 ## Branch structure
 
-Each `pr/` branch holds one part of this topic on top of upstream and says in its `BRANCH.md` what it is based on.
-`main` holds all of them.
+Every branch holds only this topic's components in `components/` (for `external_components`); the ESPHome core and
+every other component come from the installed ESPHome or from the topic repos named above. Each `pr/` branch holds
+one part of this topic and says in its `BRANCH.md` what it is based on; `main` holds all of them. The display / lvgl
+parts of the `pr/display-video-output*` branches are in esphome-mipi-display / dev-lvgl_9.5, the esp32 parts of
+`pr/esp32-require-*` in esphome-esp32-platform, the api part of `pr/api-camera-jpeg-only` in esphome-network.
 
 - `pr/api-camera-jpeg-only`: `pr/camera-encoder-h264`
 - `pr/apps`: upstream only
