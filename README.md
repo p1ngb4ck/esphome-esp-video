@@ -234,10 +234,10 @@ player's `pictures` / `controls` / `queue` / `extended_api_services`, `online_im
 ## Branches
 
 One branch per change; `main` contains every branch. Base: ESPHome `dev` at `994a87176f`. The video output builds on
-the display topic's scanout and color depth 32 ([esphome-mipi-display](https://github.com/p1ngb4ck/esphome-mipi-display)
-`pr/mipi-dsi-scanout`, `pr/lvgl-color-depth-32`). `pr/display-video-output` is also based on esphome-hid's
-`pr/lvgl-remote-input` ([esphome-hid](https://github.com/p1ngb4ck/esphome-hid)); that is branch history, no esp-video
-code uses it.
+the display topic's scanout ([esphome-mipi-display](https://github.com/p1ngb4ck/esphome-mipi-display)
+`pr/mipi-dsi-scanout`) and LVGL's color depth 32 ([dev-lvgl_9.5](https://github.com/p1ngb4ck/dev-lvgl_9.5)
+`pr/lvgl-color-depth-32`). `pr/display-video-output` is also based on `pr/lvgl-remote-input` (dev-lvgl_9.5); that is
+branch history, no esp-video code uses it.
 
 Per branch: change; needs; chips.
 
@@ -282,8 +282,9 @@ Per branch: change; needs; chips.
 
 `pr/storage` is in [esphome-storage-interface](https://github.com/p1ngb4ck/esphome-storage-interface),
 `pr/esp32-idf-component-override-path` in [esphome-esp32-platform](https://github.com/p1ngb4ck/esphome-esp32-platform),
-`pr/relay-link` in [esphome-relay-link](https://github.com/p1ngb4ck/esphome-relay-link), `pr/mipi-dsi-scanout` and
-`pr/lvgl-color-depth-32` in esphome-mipi-display, `pr/lvgl-remote-input` in esphome-hid. usb_uvc's video output part
+`pr/relay-link` in [esphome-relay-link](https://github.com/p1ngb4ck/esphome-relay-link), `pr/mipi-dsi-scanout` in
+esphome-mipi-display, the `lvgl` parts of `pr/mipi-dsi-scanout`, `pr/lvgl-color-depth-32` and `pr/lvgl-remote-input`
+in the lvgl topic [dev-lvgl_9.5](https://github.com/p1ngb4ck/dev-lvgl_9.5). usb_uvc's video output part
 is `pr/usb-uvc-video-output` in [esphome-usb-drivers](https://github.com/p1ngb4ck/esphome-usb-drivers).
 
 All topics together: `github://p1ngb4ck/esphome@dev`. `external_components` replaces components only; the ESPHome
@@ -321,8 +322,8 @@ parts of the `pr/display-video-output*` branches are in esphome-mipi-display / d
 - `pr/avi-media-player`: `pr/avi`, `pr/display-video-output`
 - `pr/camera-encoder-h264`: upstream only
 - `pr/camera-encoder-option`: `pr/esp32-require-h264-encoder`, `pr/mipi-csi-hw-jpeg`
-- `pr/display-video-output`: `pr/esp32-require-hw-jpeg`, `pr/lvgl-remote-input` of p1ngb4ck/esphome-hid,
-  `pr/lvgl-color-depth-32` of p1ngb4ck/esphome-mipi-display, `pr/mipi-dsi-scanout` of p1ngb4ck/esphome-mipi-display
+- `pr/display-video-output`: `pr/esp32-require-hw-jpeg`, `pr/lvgl-remote-input` and `pr/lvgl-color-depth-32` of
+  p1ngb4ck/dev-lvgl_9.5, `pr/mipi-dsi-scanout` of p1ngb4ck/esphome-mipi-display
 - `pr/display-video-output-page-draw`: `pr/display-video-output`
 - `pr/display-video-output-rows`: `pr/display-video-output-page-draw`
 - `pr/esp32-require-h264-encoder`: `pr/camera-encoder-h264`, `pr/esp32-require-hw-jpeg`
