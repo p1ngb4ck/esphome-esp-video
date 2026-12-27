@@ -163,7 +163,7 @@ LVGL), an AVI player with sound, screenshots and screencasts of the UI, a stream
 streamed from Home Assistant, pictures, slideshows, play queues and on-screen controls for every media player, and
 an app structure that keeps apps from fighting over the screen.
 
-Base: ESPHome `dev` at `994a87176f`.
+Base: ESPHome `dev` at `d09d54a773`.
 
 ## Examples
 
@@ -233,7 +233,7 @@ player's `pictures` / `controls` / `queue` / `extended_api_services`, `online_im
 
 ## Branches
 
-One branch per change; `main` contains every branch. Base: ESPHome `dev` at `994a87176f`. The video output builds on
+One branch per change; `main` contains every branch. Base: ESPHome `dev` at `d09d54a773`. The video output builds on
 the display topic's scanout and color depth 32 ([esphome-mipi-display](https://github.com/p1ngb4ck/esphome-mipi-display)
 `pr/mipi-dsi-scanout`, `pr/lvgl-color-depth-32`). `pr/display-video-output` is also based on esphome-hid's
 `pr/lvgl-remote-input` ([esphome-hid](https://github.com/p1ngb4ck/esphome-hid)); that is branch history, no esp-video
