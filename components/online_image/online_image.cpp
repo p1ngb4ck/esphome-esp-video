@@ -105,8 +105,11 @@ void OnlineImage::update() {
       return;
     }
     // JPEG requires the complete image in the buffer before decoding — same rule as http
-    if (format == runtime_image::JPEG && this->storage_size_ > this->download_buffer_.size()) {
-      this->download_buffer_.resize(this->storage_size_);
+    if (format == runtime_image::JPEG && this->storage_size_ > this->download_buffer_.size() &&
+        this->download_buffer_.resize(this->storage_size_) == 0) {
+      this->end_connection_();
+      this->download_error_callback_.call();
+      return;
     }
     ESP_LOGI(TAG, "Reading image from storage (Size: %llu)", (unsigned long long) this->storage_size_);
     this->start_time_ = millis();
@@ -523,6 +526,7 @@ void OnlineImage::release() {
 
   // End any active connection
   this->end_connection_();
+  this->download_buffer_.release();
 
   // Call parent's release to free the image buffer
   RuntimeImage::release();
