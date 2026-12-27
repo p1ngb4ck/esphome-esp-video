@@ -33,6 +33,7 @@ class PsramRing : public ring_buffer::RingBuffer {
     auto ring = std::make_shared<PsramRing>();
     if (xRingbufferCreateStatic(len, RINGBUF_TYPE_BYTEBUF, storage, &ring->structure_) != ring->handle_())
       return nullptr;
+    ring->size_ = len;
     ring->created_ = true;
     return ring;
   }
