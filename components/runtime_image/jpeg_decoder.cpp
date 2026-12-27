@@ -120,6 +120,23 @@ int JpegDecoder::decode_rgb565_(jpeg_decoder_handle_t decoder, uint8_t *buffer, 
   const uint32_t pw = (info.width + (wide ? 15 : 7)) & ~(wide ? 15u : 7u);
   const uint32_t ph = (info.height + (info.sample_method == JPEG_DOWN_SAMPLING_YUV420 ? 15 : 7)) &
                       ~(info.sample_method == JPEG_DOWN_SAMPLING_YUV420 ? 15u : 7u);
+  const size_t capacity = this->image_->buffer_capacity(bw, bh);
+  jpeg_decode_cfg_t decode_cfg{};
+  decode_cfg.output_format = JPEG_DECODE_OUT_FORMAT_RGB565;
+  decode_cfg.rgb_order = JPEG_DEC_RGB_ELEMENT_ORDER_BGR;
+  decode_cfg.conv_std = JPEG_YUV_RGB_CONV_STD_BT601;
+  uint32_t out_size = 0;
+  if (info.width == static_cast<uint32_t>(bw) && info.height == static_cast<uint32_t>(bh) && pw == info.width &&
+      ph == info.height && !this->image_is_big_endian_()) {
+    const esp_err_t direct_err = jpeg_decoder_process(decoder, &decode_cfg, buffer, static_cast<uint32_t>(size), target,
+                                                      static_cast<uint32_t>(capacity), &out_size);
+    if (direct_err == ESP_OK && out_size != 0)
+      return 1;
+    if (direct_err != ESP_ERR_INVALID_ARG) {
+      ESP_LOGE(TAG, "Hardware JPEG decode failed: %d", direct_err);
+      return DECODE_ERROR_INTERNAL_DECODER_ERROR;
+    }
+  }
   jpeg_decode_memory_alloc_cfg_t alloc_cfg{};
   alloc_cfg.buffer_direction = JPEG_DEC_ALLOC_OUTPUT_BUFFER;
   size_t scratch_capacity = 0;
@@ -129,11 +146,7 @@ int JpegDecoder::decode_rgb565_(jpeg_decoder_handle_t decoder, uint8_t *buffer, 
     ESP_LOGE(TAG, "Could not allocate JPEG output buffer");
     return DECODE_ERROR_OUT_OF_MEMORY;
   }
-  jpeg_decode_cfg_t decode_cfg{};
-  decode_cfg.output_format = JPEG_DECODE_OUT_FORMAT_RGB565;
-  decode_cfg.rgb_order = JPEG_DEC_RGB_ELEMENT_ORDER_BGR;
-  decode_cfg.conv_std = JPEG_YUV_RGB_CONV_STD_BT601;
-  uint32_t out_size = 0;
+  out_size = 0;
   esp_err_t err = jpeg_decoder_process(decoder, &decode_cfg, buffer, static_cast<uint32_t>(size), scratch,
                                        static_cast<uint32_t>(scratch_capacity), &out_size);
   if (err != ESP_OK || out_size == 0) {
@@ -151,7 +164,6 @@ int JpegDecoder::decode_rgb565_(jpeg_decoder_handle_t decoder, uint8_t *buffer, 
     heap_caps_free(scratch);
     return DECODE_ERROR_INTERNAL_DECODER_ERROR;
   }
-  const size_t capacity = this->image_->buffer_capacity(bw, bh);
   if (ow != static_cast<uint32_t>(bw) || oh != static_cast<uint32_t>(bh))
     memset(target, 0, capacity);
   esp_cache_msync(target, capacity, ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_TYPE_DATA);

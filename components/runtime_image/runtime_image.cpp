@@ -53,11 +53,7 @@ RuntimeImage::RuntimeImage(ImageFormat format, image::ImageType type, image::Tra
       placeholder_(placeholder) {}
 
 RuntimeImage::~RuntimeImage() {
-#ifdef USE_LVGL_IMAGE
-  for (lv_obj_t *obj : this->lvgl_widgets_)
-    lv_obj_remove_event_cb_with_user_data(obj, lvgl_widget_deleted, this);
-  this->lvgl_widgets_.clear();
-#endif
+  image::notify_image_changed(this, true);
   this->release();
 }
 
@@ -186,51 +182,7 @@ void RuntimeImage::map_chroma_key(Color &color) {
   }
 }
 
-#ifdef USE_LVGL
-lv_image_dsc_t *RuntimeImage::get_lv_image_dsc() {
-  if (this->data_start_ == nullptr && this->placeholder_ != nullptr) {
-    this->dsc_ = *this->placeholder_->get_lv_image_dsc();
-    return &this->dsc_;
-  }
-  return Image::get_lv_image_dsc();
-}
-#endif
-
-#ifdef USE_LVGL_IMAGE
-void RuntimeImage::add_lvgl_widget(lv_obj_t *obj) {
-  if (std::find(this->lvgl_widgets_.begin(), this->lvgl_widgets_.end(), obj) != this->lvgl_widgets_.end())
-    return;
-  this->lvgl_widgets_.push_back(obj);
-  lv_obj_add_event_cb(obj, lvgl_widget_deleted, LV_EVENT_DELETE, this);
-}
-
-void RuntimeImage::lvgl_widget_deleted(lv_event_t *event) {
-  auto *image = static_cast<RuntimeImage *>(lv_event_get_user_data(event));
-  auto &widgets = image->lvgl_widgets_;
-  widgets.erase(std::remove(widgets.begin(), widgets.end(), lv_event_get_target_obj(event)), widgets.end());
-}
-#endif
-
-void RuntimeImage::refresh_lvgl_() {
-#ifdef USE_LVGL
-  // Not a virtual call: this also runs from the destructor
-  lv_image_dsc_t *dsc = this->RuntimeImage::get_lv_image_dsc();
-#ifdef USE_LVGL_IMAGE
-  auto &widgets = this->lvgl_widgets_;
-  for (size_t i = 0; i < widgets.size();) {
-    lv_obj_t *obj = widgets[i];
-    if (lv_image_get_src(obj) == dsc) {
-      // Setting the same source makes the widget read the size again, and redraws it
-      ::lv_image_set_src(obj, dsc);
-      i++;
-    } else {
-      lv_obj_remove_event_cb_with_user_data(obj, lvgl_widget_deleted, this);
-      widgets.erase(widgets.begin() + i);
-    }
-  }
-#endif
-#endif
-}
+void RuntimeImage::refresh_lvgl_() { image::notify_image_changed(this); }
 
 void RuntimeImage::draw(int x, int y, display::Display *display, Color color_on, Color color_off) {
   if (this->data_start_) {

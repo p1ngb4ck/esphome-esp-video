@@ -1,6 +1,6 @@
 from esphome import automation
 import esphome.codegen as cg
-from esphome.components import runtime_image
+from esphome.components import display, runtime_image
 from esphome.components.const import CONF_REQUEST_HEADERS
 from esphome.components.http_request import CONF_HTTP_REQUEST_ID, HttpRequestComponent
 from esphome.components.image import CONF_TRANSPARENCY, add_metadata
@@ -8,6 +8,7 @@ from esphome.components.runtime_image import IMAGE_FORMATS
 import esphome.config_validation as cv
 from esphome.const import (
     CONF_BUFFER_SIZE,
+    CONF_DISPLAY_ID,
     CONF_FORMAT,
     CONF_ID,
     CONF_ON_ERROR,
@@ -25,10 +26,10 @@ def AUTO_LOAD(config: ConfigType) -> list[str]:
     """runtime_image is always needed. http_request is only required for a network url: source;
     a local path: source needs storage instead and pulls in nothing http-related."""
     load = ["runtime_image"]
-    if config and config.get(CONF_PATH) is not None:
-        load.append("storage")
-    else:
+    if config and config.get(CONF_URL) is not None:
         load.append("http_request")
+    else:
+        load.append("storage")
     return load
 
 
@@ -71,6 +72,7 @@ ONLINE_IMAGE_SCHEMA = (
             cv.GenerateID(CONF_HTTP_REQUEST_ID): cv.use_id(HttpRequestComponent),
             cv.Optional(CONF_URL): cv.url,
             cv.Optional(CONF_PATH): _validate_local_path,
+            cv.Optional(CONF_DISPLAY_ID): cv.use_id(display.DisplayClient),
             # AUTO (Content-Type detection) is online_image specific; not in the shared registry
             cv.Required(CONF_FORMAT): cv.one_of(*IMAGE_FORMATS, "AUTO", upper=True),
             cv.Optional(CONF_BUFFER_SIZE, default=65536): cv.int_range(256, 65536),
@@ -91,14 +93,15 @@ ONLINE_IMAGE_SCHEMA = (
 def _validate_source(config: ConfigType) -> ConfigType:
     has_url = config.get(CONF_URL) is not None
     has_path = config.get(CONF_PATH) is not None
-    if has_url == has_path:
+    if has_url and has_path:
         raise cv.Invalid(
-            "Specify exactly one image source: 'url' (an http(s):// address) or "
-            "'path' (a local storage path)."
+            "Specify at most one image source: 'url' (an http(s):// address) or "
+            "'path' (a local storage path); without one the source is set by "
+            "online_image.set_url."
         )
     # A local path never uses http_request; drop the auto-generated id so the component
     # neither parents nor auto-loads http_request.
-    if has_path:
+    if not has_url:
         config.pop(CONF_HTTP_REQUEST_ID, None)
     return config
 
@@ -109,8 +112,6 @@ ONLINE_IMAGE_CONFIG_SCHEMA = cv.All(
     ONLINE_IMAGE_SCHEMA,
     _validate_source,
     cv.require_framework_version(
-        # esp8266 not supported yet; if enabled in the future, minimum version of 2.7.0 is needed
-        # esp8266_arduino=cv.Version(2, 7, 0),
         esp32_arduino=cv.Version(0, 0, 0),
         esp_idf=cv.Version(4, 0, 0),
         rp2_arduino=cv.Version(0, 0, 0),
@@ -176,9 +177,9 @@ async def setup_online_image(config: ConfigType) -> None:
         config[CONF_TRANSPARENCY],
     )
 
-    source = config[CONF_URL] if CONF_URL in config else config[CONF_PATH]
-    var = cg.new_Pvariable(
-        config[CONF_ID],
+    source = config[CONF_URL] if CONF_URL in config else config.get(CONF_PATH, "")
+    var = await cg.new_component(
+        config,
         source,
         settings.width,
         settings.height,
@@ -189,12 +190,13 @@ async def setup_online_image(config: ConfigType) -> None:
         config[CONF_BUFFER_SIZE],
         settings.byte_order_big_endian,
     )
-    await cg.register_component(var, config)
     if CONF_HTTP_REQUEST_ID in config:
         cg.add_define("USE_ONLINE_IMAGE_HTTP")
         await cg.register_parented(var, config[CONF_HTTP_REQUEST_ID])
     if settings.double_buffer:
         cg.add(var.set_double_buffer(True))
+    if CONF_DISPLAY_ID in config:
+        cg.add(var.set_display_client(await cg.get_variable(config[CONF_DISPLAY_ID])))
 
     for key, value in config.get(CONF_REQUEST_HEADERS, {}).items():
         if isinstance(value, Lambda):

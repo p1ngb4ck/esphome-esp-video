@@ -31,17 +31,18 @@ namespace esphome::mipi_csi {
 
 ESPHOME_LOG_TAG(TAG, "mipi_csi");
 
-static constexpr uint32_t CAPTURE_TASK_STACK_SIZE = 4096;
+static constexpr uint32_t CAPTURE_TASK_STACK_SIZE = 6144;
 static constexpr UBaseType_t CAPTURE_TASK_PRIORITY = 1;
 static constexpr BaseType_t CAPTURE_TASK_CORE = 1;
 static constexpr uint32_t JPEG_ENGINE_TIMEOUT_MS = 200;
+static constexpr uint8_t MIN_FRAME_BUFFERS = 2;
 
 /// How a configured pixel format maps onto the video device and the JPEG encoder.
 struct FormatMapping {
   uint32_t fourcc;
   jpeg_enc_input_format_t jpeg_input;
   jpeg_down_sampling_type_t sub_sample;
-  uint8_t bytes_per_pixel;
+  uint8_t bits_per_pixel;
   const char *name;
   esp_cam_sensor_output_format_t sensor_format;
 };
@@ -49,20 +50,54 @@ struct FormatMapping {
 static FormatMapping get_format_mapping(PixelFormat format) {
   switch (format) {
     case PixelFormat::PIXEL_FORMAT_RGB888:
-      return {V4L2_PIX_FMT_RGB24, JPEG_ENCODE_IN_FORMAT_RGB888, JPEG_DOWN_SAMPLING_YUV444, 3, "RGB888",
+      return {V4L2_PIX_FMT_RGB24, JPEG_ENCODE_IN_FORMAT_RGB888, JPEG_DOWN_SAMPLING_YUV444, 24, "RGB888",
               ESP_CAM_SENSOR_PIXFORMAT_RGB888};
     case PixelFormat::PIXEL_FORMAT_YUV422:
-      return {V4L2_PIX_FMT_UYVY, JPEG_ENCODE_IN_FORMAT_YUV422, JPEG_DOWN_SAMPLING_YUV422, 2, "YUV422",
+      return {V4L2_PIX_FMT_UYVY, JPEG_ENCODE_IN_FORMAT_YUV422, JPEG_DOWN_SAMPLING_YUV422, 16, "YUV422",
               ESP_CAM_SENSOR_PIXFORMAT_YUV422};
     case PixelFormat::PIXEL_FORMAT_GRAYSCALE:
-      return {V4L2_PIX_FMT_GREY, JPEG_ENCODE_IN_FORMAT_GRAY, JPEG_DOWN_SAMPLING_GRAY, 1, "GRAYSCALE",
+      return {V4L2_PIX_FMT_GREY, JPEG_ENCODE_IN_FORMAT_GRAY, JPEG_DOWN_SAMPLING_GRAY, 8, "GRAYSCALE",
               ESP_CAM_SENSOR_PIXFORMAT_GRAYSCALE};
+    case PixelFormat::PIXEL_FORMAT_YUV420:
+      return {V4L2_PIX_FMT_YUV420, JPEG_ENCODE_IN_FORMAT_RGB565, JPEG_DOWN_SAMPLING_YUV422, 12, "YUV420",
+              ESP_CAM_SENSOR_PIXFORMAT_RGB565};
     case PixelFormat::PIXEL_FORMAT_RGB565:
     default:
-      return {V4L2_PIX_FMT_RGB565, JPEG_ENCODE_IN_FORMAT_RGB565, JPEG_DOWN_SAMPLING_YUV422, 2, "RGB565",
+      return {V4L2_PIX_FMT_RGB565, JPEG_ENCODE_IN_FORMAT_RGB565, JPEG_DOWN_SAMPLING_YUV422, 16, "RGB565",
               ESP_CAM_SENSOR_PIXFORMAT_RGB565};
   }
 }
+
+static PixelFormat sensor_pixel_format(esp_cam_sensor_output_format_t format) {
+  switch (format) {
+    case ESP_CAM_SENSOR_PIXFORMAT_YUV422:
+    case ESP_CAM_SENSOR_PIXFORMAT_YUV422_YUYV:
+      return PixelFormat::PIXEL_FORMAT_YUV422;
+    case ESP_CAM_SENSOR_PIXFORMAT_YUV420:
+      return PixelFormat::PIXEL_FORMAT_YUV420;
+    case ESP_CAM_SENSOR_PIXFORMAT_RGB888:
+      return PixelFormat::PIXEL_FORMAT_RGB888;
+    case ESP_CAM_SENSOR_PIXFORMAT_GRAYSCALE:
+      return PixelFormat::PIXEL_FORMAT_GRAYSCALE;
+    default:
+      return PixelFormat::PIXEL_FORMAT_RGB565;
+  }
+}
+
+#ifdef USE_CSI_VIDEO_OUTPUT
+static ppa_srm_color_mode_t ppa_color_mode(PixelFormat format) {
+  switch (format) {
+    case PixelFormat::PIXEL_FORMAT_RGB888:
+      return PPA_SRM_COLOR_MODE_RGB888;
+    case PixelFormat::PIXEL_FORMAT_YUV422:
+      return PPA_SRM_COLOR_MODE_YUV422_UYVY;
+    case PixelFormat::PIXEL_FORMAT_YUV420:
+      return PPA_SRM_COLOR_MODE_YUV420;
+    default:
+      return PPA_SRM_COLOR_MODE_RGB565;
+  }
+}
+#endif
 
 /// Holds the four characters of a fourcc code plus a terminator, for logging.
 using FourccName = char[5];
@@ -94,6 +129,7 @@ void MipiCsiCamera::setup() {
     this->mark_failed();
     return;
   }
+  this->fit_resolution_();
   // Nothing more until an image or a stream is asked for (start_capture_)
   this->disable_loop();
 }
@@ -157,7 +193,20 @@ void MipiCsiCamera::power_off_() {
   this->sensor_ready_ = false;
 }
 
+void MipiCsiCamera::set_sensor(const char *name, SensorDetect detect, uint16_t sccb_addr, const void *tuning) {
+  this->sensor_name_ = name;
+  this->tuning_ = tuning;
+  this->detect_entry_.detect = detect;
+  this->detect_entry_.port = ESP_CAM_SENSOR_MIPI_CSI;
+  this->detect_entry_.sccb_addr = sccb_addr;
+  this->fit_resolution_();
+}
+
 bool MipiCsiCamera::init_video_() {
+  if (!this->has_sensor() && this->sensor_name_[0] == '\0') {
+    ESP_LOGE(TAG, "No camera sensor package installed");
+    return false;
+  }
   // The ISP's algorithms (esp_ipa, a prebuilt library) log every frame at debug level: warnings and errors only
   static const char *const IPA_TAGS[] = {"esp_ipa_acc", "esp_ipa_adn", "esp_ipa_aen", "esp_ipa_af", "esp_ipa_agc",
                                          "esp_ipa_atc", "esp_ipa_awb", "esp_ipa_ext", "esp_ipa_ian"};
@@ -182,6 +231,7 @@ bool MipiCsiCamera::init_video_() {
 
   esp_video_init_config_t video_config{};
   video_config.csi = &csi_config;
+  esp_video_init_set_csi_detect(this->has_sensor() ? &this->detect_entry_ : nullptr, this->tuning_);
 
   // The ISP is always initialized as well: esp_video routes RAW sensors through it and starts the
   // IPA pipeline itself, and simply bypasses it for sensors that already output RGB or YUV.
@@ -217,34 +267,93 @@ void MipiCsiCamera::collect_resolutions_() {
   }
 }
 
+void MipiCsiCamera::fit_resolution_() {
+#ifdef USE_CSI_VIDEO_OUTPUT
+  uint32_t screen_w = 0;
+  uint32_t screen_h = 0;
+  if (!this->auto_resolution_ || this->output_ == nullptr || !this->output_->screen_size(&screen_w, &screen_h) ||
+      screen_w == 0 || screen_h == 0)
+    return;
+  const Resolution *best = nullptr;
+  uint8_t best_rank = 0;
+  for (uint8_t i = 0; i != this->resolution_count_; i++) {
+    const Resolution &mode = this->resolutions_[i];
+    const bool encodable = this->h264_encoder_ == nullptr || (mode.width % 16 == 0 && mode.width <= 1920);
+    const bool fills = mode.width >= screen_w || mode.height >= screen_h;
+    const uint8_t rank = (encodable ? 2 : 0) + (fills ? 1 : 0);
+    const uint32_t area = static_cast<uint32_t>(mode.width) * mode.height;
+    const uint32_t best_area = best != nullptr ? static_cast<uint32_t>(best->width) * best->height : 0;
+    if (best == nullptr || rank > best_rank || (rank == best_rank && (fills ? area < best_area : area > best_area))) {
+      best = &mode;
+      best_rank = rank;
+    }
+  }
+  if (best == nullptr)
+    return;
+  this->width_ = best->width;
+  this->height_ = best->height;
+#endif
+}
+
 bool MipiCsiCamera::switch_resolution(uint16_t width, uint16_t height) {
   bool known = this->resolution_count_ == 0;
   for (uint8_t i = 0; i != this->resolution_count_ && !known; i++)
     known = this->resolutions_[i].width == width && this->resolutions_[i].height == height;
   if (!known || width == 0 || height == 0)
     return false;
+  this->auto_resolution_ = false;
   if (width == this->width_ && height == this->height_)
     return true;
   this->width_ = width;
   this->height_ = height;
-  if (this->state_ == State::RUNNING) {
-    this->state_ = State::STOPPING;
-    this->stop_wanted_.store(true);
-  }
+  if (this->state_ == State::RUNNING)
+    this->stop_capture_();
   this->enable_loop();
   return true;
 }
 
+void MipiCsiCamera::stop_capture_() {
+  this->state_ = State::STOPPING;
+  this->stop_wanted_.store(true);
+  if (this->capture_task_handle_ != nullptr)
+    xTaskNotifyGive(this->capture_task_handle_);
+}
+
 #ifdef USE_CSI_VIDEO_OUTPUT
-void MipiCsiCamera::show_on_canvas(bool on) {
-  if (on == this->output_on_)
+void MipiCsiCamera::show_on_canvas(bool on, display::VideoCanvas *canvas) {
+  if (on == this->output_on_ && (!on || canvas == this->wanted_canvas_))
     return;
-  this->output_on_ = on;
-  this->set_direct(on);
-  if (!on && this->holds_())
+  if (this->output_on_ && this->holds_())
     this->canvas_->close();
-  if (!on)
+  this->output_on_ = on;
+  this->wanted_canvas_ = on ? canvas : nullptr;
+  if (on != this->direct_.load())
+    this->set_direct(on);
+  if (!on || canvas != nullptr)
     this->fit_free_();
+}
+
+void MipiCsiCamera::show_embedded_(int8_t held) {
+  const uint8_t *data = this->buffers_[held].data;
+  const ppa_srm_color_mode_t cm = ppa_color_mode(this->capture_format_);
+  if (this->holds_() && this->canvas_ != this->wanted_canvas_)
+    this->canvas_->close();
+  this->direct_users_ = 2;
+  this->direct_given_ = true;
+  if (this->capture_format_ != PixelFormat::PIXEL_FORMAT_GRAYSCALE &&
+      this->output_->show_raw_on(this->wanted_canvas_, data, this->width_, this->height_, this->framerate_, cm, this,
+                                 [this]() { this->release_direct_frame(); }, this->turned_)) {
+    this->canvas_ = this->wanted_canvas_;
+  } else {
+    if (this->output_->held(this) == this->wanted_canvas_)
+      this->canvas_ = this->wanted_canvas_;
+    this->release_direct_frame();
+  }
+  if (this->direct_callback_.size() != 0) {
+    this->direct_callback_.call(data, this->width_, this->height_);
+  } else {
+    this->release_direct_frame();
+  }
 }
 
 bool MipiCsiCamera::fit_start_(const uint8_t *frame) {
@@ -257,28 +366,34 @@ bool MipiCsiCamera::fit_start_(const uint8_t *frame) {
                       16.0f;
   if (scale <= 0.0f)
     return false;
-  const uint8_t bpp = this->bytes_per_pixel_();
+  const uint8_t bpp = display::VideoCanvas::page_bpp();
   const auto out_w = static_cast<uint16_t>(static_cast<uint32_t>(static_cast<float>(this->width_) * scale) & ~1u);
-  const auto out_h = static_cast<uint16_t>(static_cast<float>(this->height_) * scale);
+  const auto out_h = static_cast<uint16_t>(static_cast<uint32_t>(static_cast<float>(this->height_) * scale) & ~1u);
   const size_t line = CONFIG_CACHE_L2_CACHE_LINE_SIZE;
   const size_t size = (static_cast<size_t>(out_w) * out_h * bpp + line - 1) & ~(line - 1);
   if (size != this->fit_size_ || this->fit_buf_[0] == nullptr) {
     if (this->holds_())
       this->canvas_->drop_frames();
     this->fit_free_();
-    ppa_client_config_t client{};
-    client.oper_type = PPA_OPERATION_SRM;
-    client.max_pending_trans_num = 1;
-    if (ppa_register_client(&client, &this->fit_ppa_) != ESP_OK) {
-      this->fit_ppa_ = nullptr;
-      return false;
+    if (this->fit_ppa_ == nullptr) {
+      ppa_client_config_t client{};
+      client.oper_type = PPA_OPERATION_SRM;
+      client.max_pending_trans_num = 1;
+      if (ppa_register_client(&client, &this->fit_ppa_) != ESP_OK) {
+        this->fit_ppa_ = nullptr;
+        return false;
+      }
+      ppa_event_callbacks_t cbs{};
+      cbs.on_trans_done = &MipiCsiCamera::fit_done_cb_;
+      if (ppa_client_register_event_callbacks(this->fit_ppa_, &cbs) != ESP_OK) {
+        ppa_unregister_client(this->fit_ppa_);
+        this->fit_ppa_ = nullptr;
+        return false;
+      }
     }
-    ppa_event_callbacks_t cbs{};
-    cbs.on_trans_done = &MipiCsiCamera::fit_done_cb_;
     for (auto &buf : this->fit_buf_)
       buf = static_cast<uint8_t *>(heap_caps_aligned_calloc(line, 1, size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-    if (ppa_client_register_event_callbacks(this->fit_ppa_, &cbs) != ESP_OK || this->fit_buf_[0] == nullptr ||
-        this->fit_buf_[1] == nullptr) {
+    if (this->fit_buf_[0] == nullptr || this->fit_buf_[1] == nullptr) {
       this->fit_free_();
       ESP_LOGW(TAG, "No PSRAM to fit %ux%u frames to the screen", this->width_, this->height_);
       return false;
@@ -293,12 +408,14 @@ bool MipiCsiCamera::fit_start_(const uint8_t *frame) {
   cfg.in.pic_h = this->height_;
   cfg.in.block_w = this->width_;
   cfg.in.block_h = this->height_;
-  cfg.in.srm_cm = bpp == 3 ? PPA_SRM_COLOR_MODE_RGB888 : PPA_SRM_COLOR_MODE_RGB565;
+  cfg.in.srm_cm = ppa_color_mode(this->capture_format_);
+  cfg.in.yuv_range = PPA_COLOR_RANGE_LIMIT;
+  cfg.in.yuv_std = PPA_COLOR_CONV_STD_RGB_YUV_BT601;
   cfg.out.buffer = this->fit_buf_[this->fit_index_];
   cfg.out.buffer_size = this->fit_size_;
   cfg.out.pic_w = this->fit_w_;
   cfg.out.pic_h = this->fit_h_;
-  cfg.out.srm_cm = cfg.in.srm_cm;
+  cfg.out.srm_cm = bpp == 3 ? PPA_SRM_COLOR_MODE_RGB888 : PPA_SRM_COLOR_MODE_RGB565;
   cfg.rotation_angle = PPA_SRM_ROTATION_ANGLE_0;
   cfg.scale_x = scale;
   cfg.scale_y = scale;
@@ -326,7 +443,7 @@ void MipiCsiCamera::fit_finish_() {
     uint8_t *shown_buf = this->fit_buf_[this->fit_index_];
     esp_cache_msync(shown_buf, this->fit_size_, ESP_CACHE_MSYNC_FLAG_DIR_M2C);
     display::VideoCanvas *shown = this->output_->show_frame(shown_buf, this->fit_w_, this->fit_h_, this->framerate_,
-                                                            this->bytes_per_pixel_(), this);
+                                                            display::VideoCanvas::page_bpp(), this);
     if (shown != nullptr)
       this->canvas_ = shown;
     this->fit_index_ ^= 1;
@@ -339,10 +456,6 @@ void MipiCsiCamera::fit_finish_() {
 void MipiCsiCamera::fit_free_() {
   if (this->fit_busy_)
     return;
-  if (this->fit_ppa_ != nullptr) {
-    ppa_unregister_client(this->fit_ppa_);
-    this->fit_ppa_ = nullptr;
-  }
   for (auto &buf : this->fit_buf_) {
     heap_caps_free(buf);
     buf = nullptr;
@@ -356,6 +469,7 @@ bool MipiCsiCamera::select_sensor_format_() {
   esp_cam_sensor_format_t chosen{};
   if (this->resolution_count_ == 0)
     this->collect_resolutions_();
+  this->fit_resolution_();
 
   if (this->width_ == 0) {
     // No resolution configured, so keep the format the sensor driver starts up with.
@@ -395,6 +509,9 @@ bool MipiCsiCamera::select_sensor_format_() {
   this->width_ = chosen.width;
   this->height_ = chosen.height;
   this->framerate_ = this->resolve_framerate_(chosen.fps);
+  this->capture_format_ = this->pixel_format_;
+  if (chosen.isp_info == nullptr && this->pixel_format_ == PixelFormat::PIXEL_FORMAT_YUV420)
+    this->capture_format_ = sensor_pixel_format(chosen.format);
   ESP_LOGD(TAG, "Sensor format '%s': %ux%u at %u fps, %s",
            chosen.name != nullptr ? chosen.name : LOG_STR_LITERAL("unnamed"), chosen.width, chosen.height, chosen.fps,
            chosen.isp_info != nullptr ? LOG_STR_LITERAL("processed by the ISP")
@@ -456,13 +573,15 @@ bool MipiCsiCamera::configure_device_() {
   if (!this->select_sensor_format_())
     return false;
 
-  const FormatMapping mapping = get_format_mapping(this->pixel_format_);
+  const FormatMapping mapping = get_format_mapping(this->capture_format_);
 
   v4l2_format format{};
   format.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
   format.fmt.pix.width = this->width_;
   format.fmt.pix.height = this->height_;
   format.fmt.pix.pixelformat = mapping.fourcc;
+  if (this->capture_format_ == PixelFormat::PIXEL_FORMAT_YUV420)
+    format.fmt.pix.quantization = V4L2_QUANTIZATION_LIM_RANGE;
   if (ioctl(this->fd_, VIDIOC_S_FMT, &format) != 0) {
     ESP_LOGE(TAG, "The camera cannot deliver %s at %ux%u: %s", mapping.name, this->width_, this->height_,
              strerror(errno));
@@ -486,13 +605,13 @@ bool MipiCsiCamera::configure_device_() {
   for (uint8_t i = 0; i < this->control_count_; i++)
     this->apply_control_(this->controls_[i].id, this->controls_[i].value, "an image control");
 
-  if (!this->read_back_format_(mapping.fourcc, mapping.bytes_per_pixel, mapping.name))
+  if (!this->read_back_format_(mapping.fourcc, mapping.bits_per_pixel, mapping.name))
     return false;
 
   return true;
 }
 
-bool MipiCsiCamera::read_back_format_(uint32_t expected_fourcc, uint8_t bytes_per_pixel, const char *name) {
+bool MipiCsiCamera::read_back_format_(uint32_t expected_fourcc, uint8_t bits_per_pixel, const char *name) {
   v4l2_format actual{};
   actual.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
   if (ioctl(this->fd_, VIDIOC_G_FMT, &actual) != 0) {
@@ -521,7 +640,7 @@ bool MipiCsiCamera::read_back_format_(uint32_t expected_fourcc, uint8_t bytes_pe
 
   this->width_ = actual.fmt.pix.width;
   this->height_ = actual.fmt.pix.height;
-  this->expected_frame_size_ = static_cast<size_t>(this->width_) * this->height_ * bytes_per_pixel;
+  this->expected_frame_size_ = static_cast<size_t>(this->width_) * this->height_ * bits_per_pixel / 8;
   return true;
 }
 
@@ -553,7 +672,7 @@ bool MipiCsiCamera::set_control(uint32_t id, int32_t value) {
     slot->id = id;
   }
   slot->value = value;
-  if (this->fd_ >= 0)
+  if (this->state_ == State::RUNNING && !this->parked_.load() && !this->failed_.load() && this->fd_ >= 0)
     this->apply_control_(id, value, "an image control");
   return true;
 }
@@ -586,14 +705,68 @@ bool MipiCsiCamera::open_jpeg_() {
     this->release_own_jpeg_engine_();
     return false;
   }
-  const FormatMapping mapping = get_format_mapping(this->pixel_format_);
+  if (this->capture_format_ == PixelFormat::PIXEL_FORMAT_YUV420 && !this->open_jpeg_source_()) {
+    ESP_LOGE(TAG, "No room for the JPEG encoder's picture (%ux%u)", this->width_, this->height_);
+    this->close_jpeg_();
+    return false;
+  }
+  const FormatMapping mapping = get_format_mapping(this->capture_format_);
   this->encoder_.open(engine, this->width_, this->height_, mapping.jpeg_input, mapping.sub_sample, this->jpeg_quality_,
                       this->jpeg_output_, jpeg_size);
   return true;
 }
 
+bool MipiCsiCamera::open_jpeg_source_() {
+  this->jpeg_source_size_ = align_piece(static_cast<size_t>(this->width_) * this->height_ * 2);
+  this->jpeg_source_ = this->alloc_(this->jpeg_source_size_);
+  if (this->jpeg_source_ == nullptr)
+    return false;
+  ppa_client_config_t client{};
+  client.oper_type = PPA_OPERATION_SRM;
+  client.max_pending_trans_num = 1;
+  if (ppa_register_client(&client, &this->jpeg_ppa_) != ESP_OK) {
+    this->jpeg_ppa_ = nullptr;
+    return false;
+  }
+  return true;
+}
+
+size_t MipiCsiCamera::encode_jpeg_(const FrameBuffer &frame) {
+  if (this->capture_format_ != PixelFormat::PIXEL_FORMAT_YUV420)
+    return this->encoder_.encode(frame.data, frame.length);
+  ppa_srm_oper_config_t cfg{};
+  cfg.in.buffer = frame.data;
+  cfg.in.pic_w = this->width_;
+  cfg.in.pic_h = this->height_;
+  cfg.in.block_w = this->width_;
+  cfg.in.block_h = this->height_;
+  cfg.in.srm_cm = PPA_SRM_COLOR_MODE_YUV420;
+  cfg.in.yuv_range = PPA_COLOR_RANGE_LIMIT;
+  cfg.in.yuv_std = PPA_COLOR_CONV_STD_RGB_YUV_BT601;
+  cfg.out.buffer = this->jpeg_source_;
+  cfg.out.buffer_size = this->jpeg_source_size_;
+  cfg.out.pic_w = this->width_;
+  cfg.out.pic_h = this->height_;
+  cfg.out.srm_cm = PPA_SRM_COLOR_MODE_RGB565;
+  cfg.rotation_angle = PPA_SRM_ROTATION_ANGLE_0;
+  cfg.scale_x = 1.0f;
+  cfg.scale_y = 1.0f;
+  cfg.mode = PPA_TRANS_MODE_BLOCKING;
+  if (ppa_do_scale_rotate_mirror(this->jpeg_ppa_, &cfg) != ESP_OK)
+    return 0;
+  return this->encoder_.encode(this->jpeg_source_, this->jpeg_source_size_);
+}
+
 void MipiCsiCamera::close_jpeg_() {
   this->encoder_.close();
+  if (this->jpeg_ppa_ != nullptr) {
+    ppa_unregister_client(this->jpeg_ppa_);
+    this->jpeg_ppa_ = nullptr;
+  }
+  if (this->jpeg_source_ != nullptr) {
+    this->free_(this->jpeg_source_);
+    this->jpeg_source_ = nullptr;
+  }
   if (this->jpeg_output_ != nullptr) {
     this->free_(this->jpeg_output_);
     this->jpeg_output_ = nullptr;
@@ -618,6 +791,13 @@ bool MipiCsiCamera::queue_buffer_(uint32_t index) {
   return ioctl(this->fd_, VIDIOC_QBUF, &buffer) == 0;
 }
 
+void MipiCsiCamera::queue_returned_() {
+  const int8_t returned = this->direct_returned_.exchange(-1);
+  if (returned >= 0 && !this->queue_buffer_(static_cast<uint32_t>(returned))) {
+    ESP_LOGW(TAG, "Returning a frame buffer failed: %s", strerror(errno));
+  }
+}
+
 bool MipiCsiCamera::start_capture_() {
   if (!this->init_video_()) {
     this->finish_stop_();
@@ -629,14 +809,19 @@ bool MipiCsiCamera::start_capture_() {
     return false;
   }
 
-  // The frames (one of them the driver's reserve: its own backup buffer is off), all from the allocator
-  const size_t frame_piece = align_piece(this->expected_frame_size_);
+  const size_t frame_piece =
+      align_piece(this->expected_frame_size_ / this->height_ * ((static_cast<size_t>(this->height_) + 15) & ~15u));
   if (!this->buffers_.try_init(this->frame_buffer_count_)) {
     this->finish_stop_();
     return false;
   }
   for (uint8_t i = 0; i < this->frame_buffer_count_; i++) {
-    uint8_t *data = this->alloc_(frame_piece);
+    const bool room = i < MIN_FRAME_BUFFERS || heap_caps_get_free_size(MALLOC_CAP_SPIRAM) >= 2 * frame_piece;
+    uint8_t *data = room ? this->alloc_(frame_piece) : nullptr;
+    if (data == nullptr && i >= MIN_FRAME_BUFFERS) {
+      ESP_LOGW(TAG, "Room for %u of %u frame buffers (%zu bytes each)", i, this->frame_buffer_count_, frame_piece);
+      break;
+    }
     if (data == nullptr) {
       ESP_LOGE(TAG, "No room for frame buffer %u (%zu bytes)", i, frame_piece);
       this->finish_stop_();
@@ -644,12 +829,13 @@ bool MipiCsiCamera::start_capture_() {
     }
     this->buffers_.push_back({data, frame_piece});
   }
+  const auto frames = static_cast<uint32_t>(this->buffers_.size());
   v4l2_requestbuffers request{};
-  request.count = this->frame_buffer_count_;
+  request.count = frames;
   request.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
   request.memory = V4L2_MEMORY_USERPTR;
-  if (ioctl(this->fd_, VIDIOC_REQBUFS, &request) != 0 || request.count != this->frame_buffer_count_) {
-    ESP_LOGE(TAG, "Requesting %u frame buffers failed: %s", this->frame_buffer_count_, strerror(errno));
+  if (ioctl(this->fd_, VIDIOC_REQBUFS, &request) != 0 || request.count != frames) {
+    ESP_LOGE(TAG, "Requesting %" PRIu32 " frame buffers failed: %s", frames, strerror(errno));
     this->finish_stop_();
     return false;
   }
@@ -686,7 +872,7 @@ bool MipiCsiCamera::start_capture_() {
     return false;
   }
   this->state_ = State::RUNNING;
-  ESP_LOGD(TAG, "Streaming: %u frames of %zu bytes", this->frame_buffer_count_, frame_piece);
+  ESP_LOGD(TAG, "Streaming: %" PRIu32 " frames of %zu bytes", frames, frame_piece);
   return true;
 }
 
@@ -700,6 +886,7 @@ void MipiCsiCamera::finish_stop_() {
     this->direct_given_ = false;
     this->direct_callback_.call(nullptr, 0, 0);
   }
+  this->direct_users_ = 0;
   this->direct_held_.store(-1);
   this->direct_returned_.store(-1);
   this->direct_ready_.store(false);
@@ -707,26 +894,13 @@ void MipiCsiCamera::finish_stop_() {
   if (this->capture_task_handle_ != nullptr) {
     vTaskDelete(this->capture_task_handle_);
     this->capture_task_handle_ = nullptr;
-  }
-  if (this->fd_ >= 0) {
-    // Ignored if the stream was never turned on
-    int type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-    ioctl(this->fd_, VIDIOC_STREAMOFF, &type);
-    v4l2_requestbuffers release{};
-    release.count = 0;
-    release.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-    release.memory = V4L2_MEMORY_USERPTR;
-    ioctl(this->fd_, VIDIOC_REQBUFS, &release);
-    close(this->fd_);
-    this->fd_ = -1;
+  } else {
+    this->release_device_();
+    this->release_engines_();
   }
   this->close_jpeg_();
   this->h264_on_.store(false);
   this->h264_ready_.store(false);
-  if (this->h264_started_ && this->h264_free_.load()) {
-    this->h264_encoder_->stop();
-    this->h264_started_ = false;
-  }
   if (this->capture_tcb_ != nullptr) {
     heap_caps_free(this->capture_tcb_);
     this->capture_tcb_ = nullptr;
@@ -739,10 +913,6 @@ void MipiCsiCamera::finish_stop_() {
     this->free_(buffer.data);
   }
   this->buffers_.release();
-  if (this->video_ready_) {
-    esp_video_deinit_with_flags(ESP_VIDEO_INIT_FLAGS_MIPI_CSI | ESP_VIDEO_INIT_FLAGS_ISP);
-    this->video_ready_ = false;
-  }
   this->current_image_.reset();
   if (this->preview_released_ != nullptr) {
     uint8_t *released = this->preview_released_;
@@ -755,9 +925,61 @@ void MipiCsiCamera::finish_stop_() {
   this->result_ready_.store(false);
   this->stop_wanted_.store(false);
   this->parked_.store(false);
+  this->release_wanted_.store(false);
+  this->released_.store(false);
   this->failed_.store(false);
   this->power_off_();
   this->state_ = State::IDLE;
+}
+
+void MipiCsiCamera::release_device_() {
+  if (this->fd_ >= 0) {
+    int type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    ioctl(this->fd_, VIDIOC_STREAMOFF, &type);
+    v4l2_requestbuffers release{};
+    release.count = 0;
+    release.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    release.memory = V4L2_MEMORY_USERPTR;
+    ioctl(this->fd_, VIDIOC_REQBUFS, &release);
+    close(this->fd_);
+    this->fd_ = -1;
+  }
+  if (this->video_ready_) {
+    esp_video_deinit_with_flags(ESP_VIDEO_INIT_FLAGS_MIPI_CSI | ESP_VIDEO_INIT_FLAGS_ISP);
+    this->video_ready_ = false;
+  }
+}
+
+void MipiCsiCamera::release_engines_() {
+  this->encoder_.close();
+  this->release_own_jpeg_engine_();
+  if (this->h264_started_ && this->h264_free_.load()) {
+    this->h264_encoder_->stop();
+    this->h264_started_ = false;
+  }
+#ifdef USE_CSI_VIDEO_OUTPUT
+  if (this->fit_ppa_ != nullptr) {
+    ppa_unregister_client(this->fit_ppa_);
+    this->fit_ppa_ = nullptr;
+  }
+#endif
+}
+
+bool MipiCsiCamera::teardown() {
+  this->single_requesters_ = 0;
+  this->stream_requesters_ = 0;
+  this->h264_requesters_.store(0);
+#ifdef USE_CSI_VIDEO_OUTPUT
+  if (this->output_on_)
+    this->show_on_canvas(false);
+#endif
+  if (this->direct_.load())
+    this->set_direct(false);
+  if (this->preview_buffer_.load() != nullptr)
+    this->set_preview_buffer(nullptr, 0);
+  if (this->state_ == State::RUNNING)
+    this->stop_capture_();
+  return true;
 }
 
 static const char *flip_state(const optional<bool> &flip) {
@@ -792,6 +1014,13 @@ void MipiCsiCamera::capture_task(void *param) {
   // The stream runs while anything is asked for, so that the ISP's auto exposure and white balance stay
   // converged. Frames nobody asked for go straight back to the driver.
   while (!self->stop_wanted_.load()) {
+    if (self->buffers_.size() == MIN_FRAME_BUFFERS) {
+      while (self->direct_held_.load() >= 0 && !self->stop_wanted_.load())
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+      if (self->stop_wanted_.load())
+        break;
+    }
+    self->queue_returned_();
     v4l2_buffer buffer{};
     buffer.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
     buffer.memory = V4L2_MEMORY_USERPTR;
@@ -800,9 +1029,17 @@ void MipiCsiCamera::capture_task(void *param) {
       self->failed_.store(true);
       break;
     }
-    const int8_t returned = self->direct_returned_.exchange(-1);
-    if (returned >= 0 && !self->queue_buffer_(static_cast<uint32_t>(returned))) {
-      ESP_LOGW(TAG, "Returning a frame buffer failed: %s", strerror(errno));
+    self->queue_returned_();
+
+    // Direct: this buffer is the reader's until it comes back (direct_returned_), the driver has the others; one
+    // returned and not re-queued yet goes first (two returns between frames would lose one)
+    const bool handed = self->direct_.load() && self->direct_held_.load() < 0 && self->direct_returned_.load() < 0 &&
+                        (buffer.flags & V4L2_BUF_FLAG_ERROR) == 0;
+    if (handed) {
+      self->direct_held_.store(static_cast<int8_t>(buffer.index));
+      self->direct_ready_.store(true);
+      self->enable_loop_soon_any_context();
+      App.wake_loop_threadsafe();
     }
 
     const bool settled = (buffer.flags & V4L2_BUF_FLAG_ERROR) == 0 && self->settled_(buffer.index);
@@ -811,7 +1048,7 @@ void MipiCsiCamera::capture_task(void *param) {
       // bounds the cache invalidation before the JPEG engine's DMA reads it.
       const FrameBuffer &frame = self->buffers_[buffer.index];
       // 0 tells the main loop that the request was not served, so a still image request is not dropped
-      self->result_length_.store(self->encoder_.encode(frame.data, frame.length));
+      self->result_length_.store(self->encode_jpeg_(frame));
       self->result_ready_.store(true);
       // Cleared last, so that an unset flag always means the result is already there
       self->frame_wanted_.store(false);
@@ -819,8 +1056,12 @@ void MipiCsiCamera::capture_task(void *param) {
       App.wake_loop_threadsafe();
     }
 
-    if (settled && self->h264_on_.load() && self->h264_free_.load())
+    if (settled && self->h264_on_.load() && self->h264_free_.load()) {
       self->encode_h264_(self->buffers_[buffer.index]);
+    } else if (settled && !self->h264_on_.load() && self->h264_requesters_.load() != 0) {
+      self->enable_loop_soon_any_context();
+      App.wake_loop_threadsafe();
+    }
 
     // Busy first, then the buffer read: a buffer ended meanwhile is either seen as gone or waited for (loop)
     self->preview_busy_.store(true);
@@ -839,23 +1080,18 @@ void MipiCsiCamera::capture_task(void *param) {
       App.wake_loop_threadsafe();
     }
 
-    // Direct: this buffer is the reader's until it comes back (direct_returned_), the driver has the others; one
-    // returned and not re-queued yet goes first (two returns between frames would lose one)
-    if (self->direct_.load() && self->direct_held_.load() < 0 && self->direct_returned_.load() < 0 &&
-        (buffer.flags & V4L2_BUF_FLAG_ERROR) == 0) {
-      self->direct_held_.store(static_cast<int8_t>(buffer.index));
-      self->direct_ready_.store(true);
-      self->enable_loop_soon_any_context();
-      App.wake_loop_threadsafe();
-      continue;
-    }
-
-    if (!self->queue_buffer_(buffer.index)) {
+    if (!handed && !self->queue_buffer_(buffer.index)) {
       ESP_LOGW(TAG, "Returning a frame buffer failed: %s", strerror(errno));
     }
   }
-  // Parked: the main loop deletes this task and gives back its stack, the buffers and esp_video
+  self->release_device_();
   self->parked_.store(true);
+  self->enable_loop_soon_any_context();
+  App.wake_loop_threadsafe();
+  while (!self->release_wanted_.load())
+    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+  self->release_engines_();
+  self->released_.store(true);
   self->enable_loop_soon_any_context();
   App.wake_loop_threadsafe();
   vTaskSuspend(nullptr);
@@ -876,8 +1112,7 @@ void MipiCsiCamera::loop() {
     }
     if (!this->start_capture_()) {
       ESP_LOGE(TAG, "The camera could not start; the requests are dropped");
-      this->single_requesters_ = 0;
-      this->stream_requesters_ = 0;
+      this->drop_requests_();
       this->disable_loop();
       return;
     }
@@ -893,12 +1128,23 @@ void MipiCsiCamera::loop() {
     if (this->fit_busy_)
       return;
 #endif
+    if (this->h264_ready_.exchange(false))
+      this->h264_free_.store(true);
+    if (this->h264_started_ && !this->h264_free_.load()) {
+      this->disable_loop();
+      return;
+    }
+    if (!this->release_wanted_.exchange(true))
+      xTaskNotifyGive(this->capture_task_handle_);
+    if (!this->released_.load() || (this->current_image_ && this->current_image_.use_count() > 1)) {
+      this->disable_loop();
+      return;
+    }
     const bool failed = this->failed_.load();
     this->finish_stop_();
     if (failed) {
       ESP_LOGE(TAG, "The stream failed; the requests are dropped");
-      this->single_requesters_ = 0;
-      this->stream_requesters_ = 0;
+      this->drop_requests_();
     }
     if (!this->has_requested_image_())
       this->disable_loop();
@@ -919,16 +1165,22 @@ void MipiCsiCamera::loop() {
     this->preview_wanted_.store(true);
   if (this->direct_ready_.exchange(false)) {
     const int8_t held = this->direct_held_.load();
+    this->direct_users_ = 1;
 #ifdef USE_CSI_VIDEO_OUTPUT
-    if (held >= 0 && this->direct_.load() && this->output_on_ &&
-        !this->output_->fits(this->width_, this->height_, this->framerate_, false, this)) {
+    if (held >= 0 && this->direct_.load() && this->output_on_ && this->wanted_canvas_ != nullptr) {
+      this->show_embedded_(held);
+    } else if (held >= 0 && this->direct_.load() && this->output_on_ &&
+               (this->capture_format_ != (display::VideoCanvas::page_bpp() == 3 ? PixelFormat::PIXEL_FORMAT_RGB888
+                                                                                 : PixelFormat::PIXEL_FORMAT_RGB565) ||
+                this->buffers_.size() == MIN_FRAME_BUFFERS ||
+                !this->output_->fits(this->width_, this->height_, this->framerate_, false, this))) {
       if (!this->fit_start_(this->buffers_[held].data))
         this->release_direct_frame();
     } else if (held >= 0 && this->direct_.load() && this->output_on_) {
       const FrameBuffer &frame = this->buffers_[held];
       esp_cache_msync(frame.data, frame.length, ESP_CACHE_MSYNC_FLAG_DIR_M2C);
       display::VideoCanvas *shown = this->output_->show_frame(frame.data, this->width_, this->height_,
-                                                              this->framerate_, this->bytes_per_pixel_(), this);
+                                                              this->framerate_, this->bits_per_pixel_() / 8, this);
       if (shown != nullptr)
         this->canvas_ = shown;
       this->release_direct_frame();
@@ -977,11 +1229,12 @@ void MipiCsiCamera::loop() {
   }
 
   // An image still being read, or a frame on its way: the reader / the task wakes the loop again
-  if (this->current_image_ || this->frame_wanted_.load()) {
+  if (this->current_image_ || this->frame_wanted_.load() || this->result_ready_.load()) {
     this->disable_loop();
     return;
   }
-  if ((this->preview_buffer_.load() != nullptr || this->direct_.load() || this->h264_started_) &&
+  if ((this->preview_buffer_.load() != nullptr || this->direct_.load() || this->h264_started_ ||
+       this->h264_requesters_.load() != 0) &&
       this->single_requesters_ == 0 && this->stream_requesters_ == 0) {
     this->close_jpeg_();   // no API image wanted: the JPEG output back to the pool
     this->disable_loop();  // only the preview / direct frames: the task wakes the loop with each frame
@@ -989,15 +1242,13 @@ void MipiCsiCamera::loop() {
   }
   if (!this->has_requested_image_()) {
     // Nothing asked for: the task stops taking frames and parks, then everything is given back
-    this->state_ = State::STOPPING;
-    this->stop_wanted_.store(true);
+    this->stop_capture_();
     this->disable_loop();
     return;
   }
   if (!this->open_jpeg_()) {
     ESP_LOGE(TAG, "No JPEG for the image requests; they are dropped");
-    this->single_requesters_ = 0;
-    this->stream_requesters_ = 0;
+    this->drop_requests_();
     this->enable_loop();  // the stop (or the preview) follows on the next pass
     return;
   }
@@ -1008,11 +1259,21 @@ void MipiCsiCamera::loop() {
 
 /* ---------------- MipiCsiCamera: requests ---------------- */
 
-uint8_t MipiCsiCamera::bytes_per_pixel_() const { return get_format_mapping(this->pixel_format_).bytes_per_pixel; }
+void MipiCsiCamera::drop_requests_() {
+  const uint8_t dropped = this->single_requesters_.exchange(0) | this->stream_requesters_.exchange(0);
+  this->tell_dropped_(dropped);
+}
+
+void MipiCsiCamera::tell_dropped_(uint8_t requesters) {
+  for (auto *listener : this->listeners_)
+    listener->on_requests_dropped(requesters);
+}
+
+uint8_t MipiCsiCamera::bits_per_pixel_() const { return get_format_mapping(this->capture_format_).bits_per_pixel; }
 
 int32_t MipiCsiCamera::frame_level_(const FrameBuffer &frame) const {
-  const size_t bpp = this->bytes_per_pixel_();
-  const size_t pixels = std::min(frame.length, this->expected_frame_size_) / bpp;
+  const size_t bits = this->bits_per_pixel_();
+  const size_t pixels = std::min(frame.length, this->expected_frame_size_) * 8 / bits;
   if (pixels == 0)
     return 0;
   esp_cache_msync(frame.data, frame.length, ESP_CACHE_MSYNC_FLAG_DIR_M2C);
@@ -1020,8 +1281,8 @@ int32_t MipiCsiCamera::frame_level_(const FrameBuffer &frame) const {
   const size_t step = pixels / samples;
   uint32_t sum = 0;
   for (size_t i = 0; i < samples; i++) {
-    const uint8_t *p = frame.data + i * step * bpp;
-    switch (this->pixel_format_) {
+    const uint8_t *p = frame.data + (i * step & ~size_t{1}) * bits / 8;
+    switch (this->capture_format_) {
       case PixelFormat::PIXEL_FORMAT_RGB565: {
         const uint16_t v = static_cast<uint16_t>(p[0] | (p[1] << 8));
         sum += ((v >> 11) & 0x1F) * 2 + ((v >> 5) & 0x3F) + (v & 0x1F) * 2;
@@ -1031,6 +1292,7 @@ int32_t MipiCsiCamera::frame_level_(const FrameBuffer &frame) const {
         sum += p[0] + p[1] + p[2];
         break;
       case PixelFormat::PIXEL_FORMAT_YUV422:
+      case PixelFormat::PIXEL_FORMAT_YUV420:
         sum += p[1];
         break;
       default:
@@ -1083,6 +1345,7 @@ void MipiCsiCamera::set_direct(bool on) {
       this->direct_given_ = false;
       this->direct_callback_.call(nullptr, 0, 0);
     }
+    this->direct_users_ = 0;
     this->release_direct_frame();
   }
   this->enable_loop_soon_any_context();
@@ -1092,10 +1355,17 @@ void MipiCsiCamera::release_direct_frame() {
   const int8_t held = this->direct_held_.load();
   if (held < 0)
     return;
+  if (this->direct_users_ > 1) {
+    this->direct_users_--;
+    return;
+  }
+  this->direct_users_ = 0;
   this->direct_given_ = false;
   // Returned first: the task, seeing nothing held, may take the next one; it re-queues this one after its next frame
   this->direct_returned_.store(held);
   this->direct_held_.store(-1);
+  if (this->capture_task_handle_ != nullptr)
+    xTaskNotifyGive(this->capture_task_handle_);
 }
 
 void MipiCsiCamera::request_image(camera::CameraRequester requester) {
@@ -1126,11 +1396,15 @@ void MipiCsiCamera::stop_stream(camera::CameraRequester requester) {
 bool MipiCsiCamera::h264_spec_(camera::CameraImageSpec *spec) const {
   spec->width = this->width_;
   spec->height = this->height_;
-  if (this->pixel_format_ == PixelFormat::PIXEL_FORMAT_RGB565) {
+  if (this->capture_format_ == PixelFormat::PIXEL_FORMAT_YUV420) {
+    spec->format = camera::PIXEL_FORMAT_YUV420;
+    return true;
+  }
+  if (this->capture_format_ == PixelFormat::PIXEL_FORMAT_RGB565) {
     spec->format = camera::PIXEL_FORMAT_RGB565;
     return true;
   }
-  if (this->pixel_format_ == PixelFormat::PIXEL_FORMAT_YUV422) {
+  if (this->capture_format_ == PixelFormat::PIXEL_FORMAT_YUV422) {
     spec->format = camera::PIXEL_FORMAT_UYVY;
     return true;
   }
@@ -1142,7 +1416,7 @@ void MipiCsiCamera::encode_h264_(const FrameBuffer &frame) {
   if (this->h264_on_.load()) {
     camera::CameraImageSpec spec{};
     this->h264_spec_(&spec);
-    FrameView view(frame.data, this->expected_frame_size_);
+    FrameView view(frame.data, frame.length);
     if (this->h264_encoder_->encode_pixels(&spec, &view) == camera::ENCODER_ERROR_SUCCESS) {
       this->h264_length_.store(this->h264_encoder_->get_output_buffer()->get_size());
       this->h264_key_.store(this->h264_encoder_->is_key_frame());
@@ -1162,8 +1436,11 @@ void MipiCsiCamera::h264_step_() {
   if (requesters != 0 && !this->h264_started_ && this->state_ == State::RUNNING) {
     camera::CameraImageSpec spec{};
     if (!this->h264_spec_(&spec) || !this->h264_encoder_->start(spec)) {
+      if (this->h264_encoder_->busy())
+        return;
       ESP_LOGE(TAG, "No H.264 stream for this camera format; the H.264 requests are dropped");
       this->h264_requesters_.store(0);
+      this->tell_dropped_(requesters);
       return;
     }
     this->h264_started_ = true;

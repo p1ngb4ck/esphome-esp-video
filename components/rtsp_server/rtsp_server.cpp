@@ -76,7 +76,7 @@ void RTSPServer::open_listener_() {
 }
 
 void RTSPServer::setup() {
-  camera::Camera *camera = camera::Camera::instance();
+  camera::Camera *camera = this->source_camera();
   if (camera == nullptr) {
     ESP_LOGE(TAG, "No camera");
     this->mark_failed();
@@ -89,11 +89,11 @@ void RTSPServer::setup() {
 #ifdef USE_RTSP_SERVER_CAPTURE
   this->setup_audio_();
 #endif
-  camera->add_listener(this);
+  camera::Camera::listen(this);
 }
 
 void RTSPServer::set_format(camera::ImageFormat format) {
-  camera::Camera *camera = camera::Camera::instance();
+  camera::Camera *camera = this->source_camera();
   if (format == this->format_ || (camera != nullptr && !camera->supports_format(format)))
     return;
   this->format_ = format;
@@ -330,14 +330,18 @@ void RTSPServer::loop() {
     }
   }
 
-  if (playing != this->streaming_ || (playing && this->stream_format_ != this->format_)) {
-    camera::Camera *camera = camera::Camera::instance();
-    if (this->streaming_)
-      camera->stop_stream_as(camera::RTSP_REQUESTER, this->stream_format_);
+  camera::Camera *camera = this->source_camera();
+  if (playing != this->streaming_ ||
+      (playing && (this->stream_format_ != this->format_ || this->stream_camera_ != camera))) {
+    if (this->streaming_ && camera::Camera::present(this->stream_camera_))
+      this->stream_camera_->stop_stream_as(camera::RTSP_REQUESTER, this->stream_format_);
     this->streaming_ = playing;
     this->stream_format_ = this->format_;
-    if (playing)
+    this->stream_camera_ = camera;
+    if (playing && camera != nullptr) {
+      camera::Camera::listen(this);
       camera->start_stream_as(camera::RTSP_REQUESTER, this->stream_format_);
+    }
   }
 #ifdef USE_RTSP_SERVER_CAPTURE
   if (audio != this->capturing_) {
@@ -362,6 +366,21 @@ void RTSPServer::loop() {
     }
   }
 #endif
+}
+
+bool RTSPServer::teardown() {
+  for (auto &session : this->sessions_)
+    session.close();
+  if (this->streaming_) {
+    if (camera::Camera::present(this->stream_camera_))
+      this->stream_camera_->stop_stream_as(camera::RTSP_REQUESTER, this->stream_format_);
+    this->streaming_ = false;
+  }
+  if (this->socket_ != nullptr) {
+    delete this->socket_;
+    this->socket_ = nullptr;
+  }
+  return true;
 }
 
 void RTSPServer::accept_new_connections_(uint32_t now) {
@@ -403,8 +422,8 @@ void RTSPServer::on_camera_image(const std::shared_ptr<camera::CameraImage> &ima
     bool key = false;
     for (auto &session : this->sessions_)
       key |= session.on_new_h264_frame(image, now);
-    if (key)
-      camera::Camera::instance()->request_key_frame();
+    if (key && camera::Camera::present(this->stream_camera_))
+      this->stream_camera_->request_key_frame();
     return;
   }
 

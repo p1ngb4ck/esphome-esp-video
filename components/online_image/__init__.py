@@ -12,7 +12,7 @@
 
 import esphome.components.image as espImage
 import esphome.config_validation as cv
-from esphome.const import CONF_PATH
+from esphome.const import CONF_URL
 from esphome.types import ConfigType
 
 from .image import ONLINE_IMAGE_CONFIG_SCHEMA, setup_online_image
@@ -22,10 +22,10 @@ def AUTO_LOAD(config: ConfigType) -> list[str]:
     """Legacy top-level form: image + runtime_image always; http_request only for a network
     url: source, storage only for a local path: source."""
     load = ["image", "runtime_image"]
-    if config and config.get(CONF_PATH) is not None:
-        load.append("storage")
-    else:
+    if config and config.get(CONF_URL) is not None:
         load.append("http_request")
+    else:
+        load.append("storage")
     return load
 
 
