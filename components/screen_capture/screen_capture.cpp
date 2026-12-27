@@ -128,10 +128,10 @@ bool ScreenCapture::capture_ready_() {
 bool ScreenCapture::capture_take_(bool cast) {
   auto take = [this](size_t size) { return this->host_->capture_alloc(size); };
   bool ok = (this->cap_frame_[0] = take(this->cap_frame_bytes_)) != nullptr &&
+            (!cast || (this->cap_frame_[1] = take(this->cap_frame_bytes_)) != nullptr) &&
             (this->cap_jpeg_[0] = take(CAP_JPEG_BYTES)) != nullptr;
   if (ok && cast) {
-    ok = (this->cap_frame_[1] = take(this->cap_frame_bytes_)) != nullptr &&
-         (this->cap_jpeg_[1] = take(CAP_JPEG_BYTES)) != nullptr &&
+    ok = (this->cap_jpeg_[1] = take(CAP_JPEG_BYTES)) != nullptr &&
          (this->cap_index_ = take(CAP_INDEX_BYTES)) != nullptr;
 #ifdef USE_SCREEN_CAPTURE_MIC
     if (ok && this->cast_sound_ && this->cap_mic_ != nullptr)
