@@ -6,7 +6,11 @@ import re
 from esphome import automation, pins
 import esphome.codegen as cg
 from esphome.components import esp32, i2c, network
-from esphome.components.const import CONF_JPEG_QUALITY
+from esphome.components.const import (
+    CONF_FRAME_BUFFER_COUNT,
+    CONF_FRAMERATE,
+    CONF_JPEG_QUALITY,
+)
 from esphome.components.display import DOMAIN as DISPLAY_DOMAIN
 from esphome.components.camera import (
     CONF_ENCODER,
@@ -41,8 +45,6 @@ from esphome.types import ConfigType
 
 from .const import (
     CONF_EXTERNAL_CLOCK,
-    CONF_FRAME_BUFFER_COUNT,
-    CONF_FRAMERATE,
     CONF_HORIZONTAL_FLIP,
     CONF_INIT_LDO,
     CONF_ON_IMAGE,
