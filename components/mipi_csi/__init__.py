@@ -7,7 +7,11 @@ from esphome import automation, pins
 import esphome.codegen as cg
 from esphome.components import esp32, i2c, network
 from esphome.components.camera_encoder import H264Encoder
-from esphome.components.const import CONF_JPEG_QUALITY
+from esphome.components.const import (
+    CONF_FRAME_BUFFER_COUNT,
+    CONF_FRAMERATE,
+    CONF_JPEG_QUALITY,
+)
 from esphome.components.display import DOMAIN as DISPLAY_DOMAIN
 from esphome.components.esp32 import add_idf_component, add_idf_sdkconfig_option
 from esphome.components.esp32.const import VARIANT_ESP32P4
@@ -32,8 +36,6 @@ from esphome.types import ConfigType
 
 from .const import (
     CONF_EXTERNAL_CLOCK,
-    CONF_FRAME_BUFFER_COUNT,
-    CONF_FRAMERATE,
     CONF_HORIZONTAL_FLIP,
     CONF_INIT_LDO,
     CONF_ON_IMAGE,
