@@ -371,17 +371,19 @@ bool AviMediaPlayer::open_() {
 }
 
 void AviMediaPlayer::task_() {
-  if (!this->open_())
-    return;
-  this->run_.store(RUN_PLAYING);
-  this->played_to_end_.store(false);
-  this->play_();
-  this->played_to_end_.store(this->run_.load() == RUN_PLAYING);
-  if (this->canvas_ != nullptr)
-    this->canvas_->stop_feed();
+  if (this->open_()) {
+    this->run_.store(RUN_PLAYING);
+    this->played_to_end_.store(false);
+    this->play_();
+    this->played_to_end_.store(this->run_.load() == RUN_PLAYING);
+    if (this->canvas_ != nullptr)
+      this->canvas_->stop_feed();
 #ifdef USE_SPEAKER
-  this->sound_stop_();
+    this->sound_stop_();
 #endif
+  }
+  if (this->reader_ != nullptr)
+    this->reader_->close();
 }
 
 void AviMediaPlayer::play_() {
@@ -395,6 +397,8 @@ void AviMediaPlayer::play_() {
     uint8_t run = this->run_.load();
     if (run == RUN_PAUSED && this->canvas_ != nullptr)
       this->canvas_->stop_feed();
+    if (run == RUN_PAUSED)
+      this->reader_->set_paused(true);
     while (run == RUN_PAUSED) {
       ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
       run = this->run_.load();
@@ -402,6 +406,7 @@ void AviMediaPlayer::play_() {
     }
     if (run != RUN_PLAYING)
       return;
+    this->reader_->set_paused(false);
     AVIFrame frame{};
     int n = this->parser_->read_next_frame(frame, this->frame_, this->frame_size_);
     while (n > 0 && frame.stream_type != AVIStreamType::VIDEO) {
