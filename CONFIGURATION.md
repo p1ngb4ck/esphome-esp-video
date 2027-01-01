@@ -181,7 +181,12 @@ player.
 | `avi_player` | - | An `avi` media player for AVI streams. |
 | `max_frame_size` | `128kB` | Largest update, 16 KB - 1 MB. |
 
-Touches on the picture go back to the sender; they come from the touchscreen through `hid`. The sender's channel list
+In full screen (no `canvas_id`, or `fullscreen: true`) a sender's whole pictures are decoded straight into the display's
+frame buffer, with LVGL paused while they show. That needs two frame buffers; otherwise, and for single rectangles, the
+picture goes through the canvas.
+
+Touches on the picture go back to the sender; they come from the touchscreen through `hid`. While a picture shows
+straight in the frame buffer, keys, characters and the mouse go to a sender that asks for them. The sender's channel list
 is in `relay_link` ([esphome-relay-link](https://github.com/p1ngb4ck/esphome-relay-link)):
 `relay_link.channels.refresh`, `relay_link.channels.play` (`index`), `relay_link.channels.stop`.
 
