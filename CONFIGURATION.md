@@ -120,7 +120,8 @@ speaker.
 | `audio_latency` | `0ms` | Delay of the sound path to compensate (a time, or a lambda returning milliseconds, e.g. a Bluetooth speaker's delay). |
 
 Plus the media player options below (`pictures`, `controls`, `queue`, ...). Files are read through the storage
-worker (`file://` paths and plain paths); HTTP streams too.
+worker (`file://` paths and plain paths); HTTP streams too. A paused file on a storage is closed and goes on at
+the exact position.
 
 ```yaml
 media_player:
